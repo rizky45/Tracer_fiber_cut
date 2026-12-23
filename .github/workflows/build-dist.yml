@@ -1,0 +1,91 @@
+name: Build Frontend Dist for Raspberry Pi 3
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-dist-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-publish:
+    name: Build dist/ & Update branch deploy-dist
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install frontend dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build production frontend (dist/)
+        run: npm run build
+
+      - name: Siapkan paket siap-deploy Raspberry Pi 3
+        run: |
+          rm -rf /tmp/tfc-deploy
+          mkdir -p /tmp/tfc-deploy/frontend/dist
+          cp -r dist/. /tmp/tfc-deploy/frontend/dist/
+          if [ -d backend ]; then
+            mkdir -p /tmp/tfc-deploy/backend
+            cp -r backend/. /tmp/tfc-deploy/backend/
+            rm -rf /tmp/tfc-deploy/backend/node_modules /tmp/tfc-deploy/backend/.env
+          fi
+          if [ -d database ]; then
+            cp -r database /tmp/tfc-deploy/database
+          fi
+          if [ -d devops ]; then
+            cp -r devops /tmp/tfc-deploy/devops
+          fi
+          cat > /tmp/tfc-deploy/README.md << 'EOF'
+          # Branch `deploy-dist` — Siap Pakai di Raspberry Pi 3
+
+          Branch ini otomatis dibuat oleh GitHub Actions dari branch `main`.
+          Berisi `frontend/dist/` (hasil build production), `backend/` (tanpa `.env` & `node_modules`), `database/`, dan `devops/`.
+
+          ## Update Cepat di Raspberry Pi 3
+          ```bash
+          rm -rf /tmp/tfc-update
+          git clone --depth 1 --branch deploy-dist https://github.com/<USERNAME>/<REPO>.git /tmp/tfc-update
+          cp -r /tmp/tfc-update/frontend/dist/. /var/www/html/tracer_fiber_cut/frontend/dist/
+          cp -r /tmp/tfc-update/backend/src/. /var/www/html/tracer_fiber_cut/backend/src/
+          cp /tmp/tfc-update/backend/package.json /var/www/html/tracer_fiber_cut/backend/package.json
+          cp /tmp/tfc-update/backend/ecosystem.config.js /var/www/html/tracer_fiber_cut/backend/ecosystem.config.js
+          cd /var/www/html/tracer_fiber_cut/backend
+          npm install --omit=dev
+          pm2 restart tracer-fiber
+          rm -rf /tmp/tfc-update
+          ```
+          EOF
+
+      - name: Upload dist artifact (cadangan unduhan manual)
+        uses: actions/upload-artifact@v4
+        with:
+          name: tracer_fiber_cut-rpi3-bundle
+          path: /tmp/tfc-deploy
+          retention-days: 14
+
+      - name: Publish snapshot ke branch deploy-dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd /tmp/tfc-deploy
+          git init -b deploy-dist
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore(build): auto build dist from ${GITHUB_SHA::7} [skip ci]"
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push --force origin deploy-dist
