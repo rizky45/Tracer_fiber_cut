@@ -363,6 +363,12 @@ export function TracerSidebar({
           </div>
           {chainPlan.rows.length > 0 && (
             <div className="space-y-1 text-xs font-mono text-slate-500 tabular-nums">
+              {chainPlan.isOriginOnRoute && nodeMap.get(originNodeId) && (
+                <div className="text-[11px] font-sans text-teal-800 bg-teal-50/70 border border-teal-200/80 rounded px-2 py-1 mb-1">
+                  Titik <strong>0.00 KM</strong> dimulai fisik dari{' '}
+                  <strong className="font-mono">{nodeMap.get(originNodeId)!.code}</strong>
+                </div>
+              )}
               {chainPlan.rows.map(({ segment: seg, startKm, endKm, reversed }) => {
                 const isCutHere = traceResult?.cutSegmentId === seg.id;
                 return (

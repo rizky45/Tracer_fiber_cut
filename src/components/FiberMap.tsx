@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import { findClosestPointOnPolyline, haversineKm } from '../lib/geo.ts';
 import type {
@@ -50,26 +50,117 @@ const NODE_COLORS: Record<NodeType, { bg: string; border: string; label: string 
   CABANG: { bg: '#2563eb', border: '#ffffff', label: 'CAB' },
 };
 
-function createNodeIcon(node: NetworkNode, isOrigin: boolean) {
+function createNodeIcon(node: NetworkNode, isOrigin: boolean, zoom: number) {
   const style = NODE_COLORS[node.type] ?? NODE_COLORS.JB;
+  const isDc = node.type === 'DC';
+  const isMajor = node.type === 'ODC' || node.type === 'OLT';
+
+  let size = 28;
+  let showLabel = true;
+  let fontSize = 9;
+  let borderWidth = 2;
+  let radius = node.type === 'JB' ? '9999px' : '7px';
+
+  if (zoom <= 11) {
+    if (isDc) {
+      size = 20;
+      fontSize = 8;
+      borderWidth = 1.5;
+      radius = '5px';
+    } else if (isMajor) {
+      size = 11;
+      showLabel = false;
+      borderWidth = 1.5;
+      radius = '3px';
+    } else {
+      size = 8;
+      showLabel = false;
+      borderWidth = 1.25;
+      radius = '9999px';
+    }
+  } else if (zoom === 12) {
+    if (isDc) {
+      size = 24;
+      fontSize = 8;
+      borderWidth = 2;
+      radius = '6px';
+    } else if (isMajor) {
+      size = 14;
+      showLabel = false;
+      borderWidth = 1.5;
+      radius = '4px';
+    } else {
+      size = 10;
+      showLabel = false;
+      borderWidth = 1.5;
+      radius = '9999px';
+    }
+  } else if (zoom === 13) {
+    if (isDc) {
+      size = 28;
+      fontSize = 9;
+      borderWidth = 2;
+      radius = '6px';
+    } else if (isMajor) {
+      size = 22;
+      fontSize = 7;
+      borderWidth = 1.5;
+      radius = '5px';
+    } else {
+      size = 14;
+      showLabel = false;
+      borderWidth = 1.5;
+      radius = '9999px';
+    }
+  } else if (zoom === 14) {
+    if (isDc) {
+      size = 31;
+      fontSize = 9;
+      borderWidth = 2;
+      radius = '7px';
+    } else if (isMajor) {
+      size = 25;
+      fontSize = 8;
+      borderWidth = 2;
+      radius = '6px';
+    } else {
+      size = 21;
+      fontSize = 7.5;
+      borderWidth = 1.5;
+      radius = node.type === 'JB' ? '9999px' : '5px';
+    }
+  } else {
+    size = isDc ? 34 : 28;
+    fontSize = 9;
+    borderWidth = 2;
+    radius = node.type === 'JB' ? '9999px' : '7px';
+  }
+
+  if (isOrigin && !showLabel) {
+    size = Math.max(size + 6, 18);
+  }
+
   const ring = isOrigin
-    ? 'box-shadow: 0 0 0 4px rgba(15, 118, 110, 0.35), 0 3px 8px rgba(15, 23, 42, 0.35);'
+    ? 'box-shadow: 0 0 0 4px rgba(15, 118, 110, 0.4), 0 3px 8px rgba(15, 23, 42, 0.35);'
+    : size <= 14
+    ? 'box-shadow: 0 1px 3px rgba(15, 23, 42, 0.45);'
     : 'box-shadow: 0 2px 6px rgba(15, 23, 42, 0.3);';
-  const size = node.type === 'DC' ? 32 : 28;
+
   const html = `
     <div style="
-      width:${size}px;height:${size}px;border-radius:${node.type === 'JB' ? '9999px' : '7px'};
-      background:${style.bg};border:2px solid ${style.border};${ring}
-      color:#fff;font-family:'JetBrains Mono',monospace;font-size:9px;font-weight:600;
+      width:${size}px;height:${size}px;border-radius:${radius};
+      background:${style.bg};border:${borderWidth}px solid ${style.border};${ring}
+      color:#fff;font-family:'JetBrains Mono',monospace;font-size:${fontSize}px;font-weight:700;
       display:flex;align-items:center;justify-content:center;letter-spacing:-0.02em;
-    ">${style.label}</div>
+      transition:width 120ms ease,height 120ms ease;
+    ">${showLabel ? style.label : ''}</div>
   `;
   return L.divIcon({
     className: 'tfc-node-marker',
     html,
     iconSize: [size, size],
     iconAnchor: [size / 2, size / 2],
-    popupAnchor: [0, -size / 2],
+    popupAnchor: [0, -Math.max(size / 2, 8)],
   });
 }
 
@@ -132,9 +223,11 @@ export function FiberMap({
   const mapRef = useRef<L.Map | null>(null);
   const tileLayerRef = useRef<L.TileLayer | null>(null);
   const labelLayerRef = useRef<L.TileLayer | null>(null);
-  const transportLayerRef = useRef<L.TileLayer | null>(null);
   const layersRef = useRef<L.LayerGroup | null>(null);
   const draftRef = useRef<L.LayerGroup | null>(null);
+  const nodeMarkersRef = useRef<Array<{ marker: L.Marker; node: NetworkNode; isOrigin: boolean }>>([]);
+  const zoomRef = useRef(12);
+  const [zoomLevel, setZoomLevel] = useState(12);
   const fittedOnceRef = useRef(false);
 
   const onMapClickRef = useRef(onMapClick);
@@ -189,6 +282,14 @@ export function FiberMap({
       });
     });
 
+    map.on('zoomend', () => {
+      const z = map.getZoom();
+      zoomRef.current = z;
+      setZoomLevel(z);
+    });
+
+    zoomRef.current = map.getZoom();
+    setZoomLevel(map.getZoom());
     mapRef.current = map;
 
     return () => {
@@ -209,10 +310,6 @@ export function FiberMap({
       map.removeLayer(labelLayerRef.current);
       labelLayerRef.current = null;
     }
-    if (transportLayerRef.current) {
-      map.removeLayer(transportLayerRef.current);
-      transportLayerRef.current = null;
-    }
 
     if (tileLayerStyle === 'satellite') {
       tileLayerRef.current = L.tileLayer(
@@ -220,14 +317,6 @@ export function FiberMap({
         {
           maxZoom: 19,
           attribution: 'Tiles &copy; Esri &mdash; Imagery',
-        }
-      ).addTo(map);
-      transportLayerRef.current = L.tileLayer(
-        'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}',
-        {
-          maxZoom: 19,
-          pane: 'overlayPane',
-          opacity: 0.78,
         }
       ).addTo(map);
       labelLayerRef.current = L.tileLayer(
@@ -418,13 +507,20 @@ export function FiberMap({
       });
     }
 
-    // 2. Network nodes (DC / OLT / ODC / JB / Shelter / Cabang)
+    // 2. Network nodes (DC / OLT / ODC / JB / Shelter / Cabang) — responsive to zoom level
+    nodeMarkersRef.current = [];
     for (const node of nodes) {
       const isOrigin = node.id === originNodeId;
       const marker = L.marker([node.lat, node.lng], {
-        icon: createNodeIcon(node, isOrigin),
-        zIndexOffset: isOrigin ? 600 : node.type === 'DC' ? 400 : 200,
+        icon: createNodeIcon(node, isOrigin, zoomRef.current),
+        zIndexOffset: isOrigin ? 600 : node.type === 'DC' ? 400 : node.type === 'ODC' || node.type === 'OLT' ? 300 : 200,
       }).addTo(group);
+
+      marker.bindTooltip(
+        `<strong>${escapeHtml(node.code)}</strong> · ${escapeHtml(node.name)} (${escapeHtml(node.type)})`,
+        { direction: 'top', offset: [0, -6] }
+      );
+      nodeMarkersRef.current.push({ marker, node, isOrigin });
 
       const connectedSegs = segments.filter(
         (s) => s.fromNodeId === node.id || s.toNodeId === node.id
@@ -554,6 +650,13 @@ export function FiberMap({
       fittedOnceRef.current = true;
     }
   }, [nodes, segments, splices, otbs, activeChainSegmentIds, originNodeId, traceResult, mapMode, editingSegmentId]);
+
+  // Smoothly resize node icons on zoom in/out without re-rendering polylines or closing popups
+  useEffect(() => {
+    for (const entry of nodeMarkersRef.current) {
+      entry.marker.setIcon(createNodeIcon(entry.node, entry.isOrigin, zoomLevel));
+    }
+  }, [zoomLevel]);
 
   // Render live draft points when drawing segment, editing existing path vertices, or placing node
   useEffect(() => {

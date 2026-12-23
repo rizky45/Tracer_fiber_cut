@@ -224,35 +224,70 @@ export function buildOrderedRouteNodes(
     };
   }
 
-  // Determine starting orientation from the shared node between segment 0 and segment 1
-  const s0 = uniqueSegs[0];
-  const s1 = uniqueSegs[1];
-  let startNode = s0.fromNodeId;
-  let nextNode = s0.toNodeId;
-  if (s0.fromNodeId === s1.fromNodeId || s0.fromNodeId === s1.toNodeId) {
-    startNode = s0.toNodeId;
-    nextNode = s0.fromNodeId;
+  // Try direct sequential walk first (fast path)
+  const tryWalk = (list: CableSegment[]) => {
+    const s0 = list[0];
+    const s1 = list[1];
+    let startNode = s0.fromNodeId;
+    let nextNode = s0.toNodeId;
+    if (s0.fromNodeId === s1.fromNodeId || s0.fromNodeId === s1.toNodeId) {
+      startNode = s0.toNodeId;
+      nextNode = s0.fromNodeId;
+    }
+    const seq: string[] = [startNode, nextNode];
+    let curr = nextNode;
+    for (let i = 1; i < list.length; i += 1) {
+      const seg = list[i];
+      if (seg.fromNodeId === curr) {
+        curr = seg.toNodeId;
+        seq.push(curr);
+      } else if (seg.toNodeId === curr) {
+        curr = seg.fromNodeId;
+        seq.push(curr);
+      } else {
+        return null;
+      }
+    }
+    return { nodeSequence: seq, orderedSegments: list };
+  };
+
+  const direct = tryWalk(uniqueSegs);
+  if (direct) return direct;
+
+  // Fallback: reconstruct connected chain order automatically (handles imported/split/unordered segments)
+  const adj = new Map<string, CableSegment[]>();
+  const addAdj = (nid: string, s: CableSegment) => {
+    if (!adj.has(nid)) adj.set(nid, []);
+    adj.get(nid)!.push(s);
+  };
+  for (const s of uniqueSegs) {
+    addAdj(s.fromNodeId, s);
+    addAdj(s.toNodeId, s);
   }
-
-  const nodeSequence: string[] = [startNode, nextNode];
-  let curr = nextNode;
-
-  for (let i = 1; i < uniqueSegs.length; i += 1) {
-    const seg = uniqueSegs[i];
-    if (seg.fromNodeId === curr) {
-      curr = seg.toNodeId;
-      nodeSequence.push(curr);
-    } else if (seg.toNodeId === curr) {
-      curr = seg.fromNodeId;
-      nodeSequence.push(curr);
-    } else {
-      throw new Error(
-        `Segmen ${seg.code} tidak terhubung berantai dari node aktif. Pastikan urutan percabangan (ODC/JB/OLT) benar.`
-      );
+  const endpoints = Array.from(adj.entries())
+    .filter(([, arr]) => arr.length === 1)
+    .map(([nid]) => nid);
+  if (endpoints.length >= 1) {
+    let curr = endpoints[0];
+    const visited = new Set<string>();
+    const ordered: CableSegment[] = [];
+    const seq: string[] = [curr];
+    while (ordered.length < uniqueSegs.length) {
+      const nextSeg = (adj.get(curr) || []).find((s) => !visited.has(s.id));
+      if (!nextSeg) break;
+      visited.add(nextSeg.id);
+      ordered.push(nextSeg);
+      curr = nextSeg.fromNodeId === curr ? nextSeg.toNodeId : nextSeg.fromNodeId;
+      seq.push(curr);
+    }
+    if (ordered.length === uniqueSegs.length) {
+      return { nodeSequence: seq, orderedSegments: ordered };
     }
   }
 
-  return { nodeSequence, orderedSegments: uniqueSegs };
+  throw new Error(
+    'Terdapat segmen yang tidak terhubung berantai pada jalur ini. Pastikan urutan percabangan (ODC/JB/OLT) benar.'
+  );
 }
 
 export interface ResolvedChainPlan {
@@ -424,16 +459,33 @@ export function traceOtdrCutAlongChain(params: {
     throw new Error(plan.error || 'Tidak ada segmen valid pada jalur aktif.');
   }
 
+  let walkNodeId = originNode.id;
   const orderedChains = plan.rows.map((row) => {
-    const directedPoints = row.reversed ? [...row.segment.points].reverse() : [...row.segment.points];
-    const fromNode = nodeMap.get(row.reversed ? row.segment.toNodeId : row.segment.fromNodeId);
-    const toNode = nodeMap.get(row.reversed ? row.segment.fromNodeId : row.segment.toNodeId);
+    const rawPts = row.segment.points;
+    const startNodeObj = nodeMap.get(walkNodeId);
+    const nextNodeId = row.segment.fromNodeId === walkNodeId ? row.segment.toNodeId : row.segment.fromNodeId;
+    const endNodeObj = nodeMap.get(nextNodeId);
+
+    // Orient the actual polyline geometry by physical proximity to the walking start node (`originNodeId` outward).
+    // This guarantees 0.000 KM ALWAYS starts at the OTDR origin even if drawn manually backwards or imported via KMZ/KML.
+    let pointsReversed = row.reversed;
+    if (rawPts.length >= 2 && startNodeObj) {
+      const distToFirst = haversineKm({ lat: startNodeObj.lat, lng: startNodeObj.lng }, rawPts[0]);
+      const distToLast = haversineKm({ lat: startNodeObj.lat, lng: startNodeObj.lng }, rawPts[rawPts.length - 1]);
+      if (Math.abs(distToFirst - distToLast) > 1e-5) {
+        pointsReversed = distToLast < distToFirst;
+      }
+    }
+
+    const directedPoints = pointsReversed ? [...rawPts].reverse() : [...rawPts];
+    walkNodeId = nextNodeId;
+
     return {
       segment: row.segment,
       points: directedPoints,
-      reversed: row.reversed,
-      fromNodeName: fromNode?.name ?? (row.reversed ? row.segment.toNodeId : row.segment.fromNodeId),
-      toNodeName: toNode?.name ?? (row.reversed ? row.segment.fromNodeId : row.segment.toNodeId),
+      reversed: pointsReversed,
+      fromNodeName: startNodeObj?.name ?? (row.reversed ? row.segment.toNodeId : row.segment.fromNodeId),
+      toNodeName: endNodeObj?.name ?? (row.reversed ? row.segment.fromNodeId : row.segment.toNodeId),
       startKm: row.startKm,
       endKm: row.endKm,
     };
