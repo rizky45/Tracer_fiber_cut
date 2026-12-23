@@ -176,6 +176,44 @@ CREATE TABLE IF NOT EXISTS import_logs (
   imported_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB;
 
+CREATE TABLE IF NOT EXISTS core_splices (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  node_id INT UNSIGNED NOT NULL,
+  segment_a_id INT UNSIGNED NOT NULL,
+  core_a_number SMALLINT UNSIGNED NOT NULL,
+  segment_b_id INT UNSIGNED NOT NULL,
+  core_b_number SMALLINT UNSIGNED NOT NULL,
+  tray_number TINYINT UNSIGNED NOT NULL DEFAULT 1,
+  status ENUM('spliced', 'passthrough', 'drop', 'cut', 'spare') NOT NULL DEFAULT 'spliced',
+  loss_db DECIMAL(6, 2) NULL,
+  notes VARCHAR(255) NULL,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX idx_splice_node (node_id),
+  INDEX idx_splice_seg_a (segment_a_id, core_a_number),
+  INDEX idx_splice_seg_b (segment_b_id, core_b_number),
+  CONSTRAINT fk_splice_node FOREIGN KEY (node_id) REFERENCES network_nodes(id) ON DELETE CASCADE,
+  CONSTRAINT fk_splice_seg_a FOREIGN KEY (segment_a_id) REFERENCES cable_segments(id) ON DELETE CASCADE,
+  CONSTRAINT fk_splice_seg_b FOREIGN KEY (segment_b_id) REFERENCES cable_segments(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS dc_otbs (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  node_id INT UNSIGNED NOT NULL,
+  otb_code VARCHAR(40) NOT NULL,
+  name VARCHAR(120) NOT NULL,
+  rack_location VARCHAR(80) NULL,
+  port_capacity SMALLINT UNSIGNED NOT NULL DEFAULT 24,
+  linked_segment_id INT UNSIGNED NULL,
+  notes VARCHAR(255) NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uq_node_otb_code (node_id, otb_code),
+  INDEX idx_otb_node (node_id),
+  INDEX idx_otb_segment (linked_segment_id),
+  CONSTRAINT fk_otb_node FOREIGN KEY (node_id) REFERENCES network_nodes(id) ON DELETE CASCADE,
+  CONSTRAINT fk_otb_segment FOREIGN KEY (linked_segment_id) REFERENCES cable_segments(id) ON DELETE SET NULL
+) ENGINE=InnoDB;
+
 CREATE OR REPLACE VIEW v_route_total_length AS
 SELECT
   r.id AS route_id,

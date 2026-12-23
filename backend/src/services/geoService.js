@@ -266,11 +266,71 @@ function traceOtdrCutAlongChain({
   };
 }
 
+function findClosestPointOnPolyline(points, target) {
+  if (!Array.isArray(points) || points.length === 0) {
+    return { legIndex: 0, ratio: 0, projected: target, distanceKm: Infinity };
+  }
+  if (points.length === 1) {
+    return { legIndex: 0, ratio: 0, projected: points[0], distanceKm: haversineKm(points[0], target) };
+  }
+  let bestLeg = 0;
+  let bestRatio = 0;
+  let bestProjected = points[0];
+  let bestDist = Infinity;
+  const cosLat = Math.cos((target.lat * Math.PI) / 180) || 1;
+  for (let i = 0; i < points.length - 1; i += 1) {
+    const a = points[i];
+    const b = points[i + 1];
+    const ax = a.lng * cosLat;
+    const ay = a.lat;
+    const bx = b.lng * cosLat;
+    const by = b.lat;
+    const px = target.lng * cosLat;
+    const py = target.lat;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const lenSq = dx * dx + dy * dy;
+    const ratio = lenSq > 0 ? Math.min(1, Math.max(0, ((px - ax) * dx + (py - ay) * dy) / lenSq)) : 0;
+    const projected = interpolateLatLng(a, b, ratio);
+    const dist = haversineKm(projected, target);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestLeg = i;
+      bestRatio = ratio;
+      bestProjected = projected;
+    }
+  }
+  return { legIndex: bestLeg, ratio: bestRatio, projected: bestProjected, distanceKm: bestDist };
+}
+
+function splitPolylineAtNode(points, nodePoint) {
+  const cleanNode = {
+    lat: Number(Number(nodePoint.lat).toFixed(6)),
+    lng: Number(Number(nodePoint.lng).toFixed(6)),
+  };
+  const proj = findClosestPointOnPolyline(points, cleanNode);
+  const firstRaw = points.slice(0, proj.legIndex + 1).map((p) => ({ lat: p.lat, lng: p.lng }));
+  const secondRaw = points.slice(proj.legIndex + 1).map((p) => ({ lat: p.lat, lng: p.lng }));
+  if (firstRaw.length === 0) firstRaw.push(points[0]);
+  if (secondRaw.length === 0) secondRaw.push(points[points.length - 1]);
+  firstRaw.push(cleanNode);
+  const secondRawFull = [cleanNode, ...secondRaw];
+  const dedupe = (arr) =>
+    arr.filter((p, idx) => idx === 0 || Math.abs(p.lat - arr[idx - 1].lat) > 1e-7 || Math.abs(p.lng - arr[idx - 1].lng) > 1e-7);
+  let firstPoints = dedupe(firstRaw);
+  let secondPoints = dedupe(secondRawFull);
+  if (firstPoints.length < 2) firstPoints = [points[0], cleanNode];
+  if (secondPoints.length < 2) secondPoints = [cleanNode, points[points.length - 1]];
+  return { firstPoints, secondPoints, distanceToLineKm: proj.distanceKm };
+}
+
 module.exports = {
   FIBER_COLORS,
   getFiberColorInfo,
   haversineKm,
   calculatePolylineLengthKm,
   buildGoogleMapsUrl,
+  findClosestPointOnPolyline,
+  splitPolylineAtNode,
   traceOtdrCutAlongChain,
 };

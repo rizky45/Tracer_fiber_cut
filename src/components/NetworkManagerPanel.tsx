@@ -31,6 +31,9 @@ interface RoutePayload {
 interface SegmentUpdatePayload {
   code: string;
   name: string;
+  fromNodeId: string;
+  toNodeId: string;
+  snapEndpoints: boolean;
   cableType: CableSegment['cableType'];
   installationType: CableSegment['installationType'];
   cableCapacity: number;
@@ -62,6 +65,7 @@ interface NetworkManagerPanelProps {
   onUpdateSegment: (id: string, payload: SegmentUpdatePayload) => Promise<void>;
   onDeleteSegment: (id: string) => Promise<void>;
   onEditSegmentPath?: (segment: CableSegment) => void;
+  onOpenNodeDetail?: (node: NetworkNode) => void;
   onCreateRoute: (payload: RoutePayload) => Promise<void>;
   onUpdateRoute: (id: string, payload: RoutePayload) => Promise<void>;
   onDeleteRoute: (id: string) => Promise<void>;
@@ -83,6 +87,7 @@ export function NetworkManagerPanel({
   onUpdateSegment,
   onDeleteSegment,
   onEditSegmentPath,
+  onOpenNodeDetail,
   onCreateRoute,
   onUpdateRoute,
   onDeleteRoute,
@@ -111,6 +116,9 @@ export function NetworkManagerPanel({
   const [segDraft, setSegDraft] = useState<SegmentUpdatePayload>({
     code: '',
     name: '',
+    fromNodeId: '',
+    toNodeId: '',
+    snapEndpoints: true,
     cableType: 'Backbone',
     installationType: 'Aerial',
     cableCapacity: 24,
@@ -266,6 +274,9 @@ export function NetworkManagerPanel({
     setSegDraft({
       code: s.code,
       name: s.name,
+      fromNodeId: s.fromNodeId,
+      toNodeId: s.toNodeId,
+      snapEndpoints: true,
       cableType: s.cableType,
       installationType: s.installationType,
       cableCapacity: s.cableCapacity,
@@ -285,6 +296,10 @@ export function NetworkManagerPanel({
     const parsedCap = Math.floor(Number(segDraft.cableCapacity));
     if (!Number.isFinite(parsedCap) || parsedCap < 2 || parsedCap > 288) {
       setSegEditError('Kapasitas core harus antara 2 sampai 288 core.');
+      return;
+    }
+    if (!segDraft.fromNodeId || !segDraft.toNodeId || segDraft.fromNodeId === segDraft.toNodeId) {
+      setSegEditError('Node Awal dan Node Akhir harus dipilih dan tidak boleh sama.');
       return;
     }
     setSavingSeg(true);
@@ -770,6 +785,45 @@ export function NetworkManagerPanel({
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                   />
                 </div>
+                <div className="md:col-span-2">
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Titik Node Awal (Dari)</label>
+                  <select
+                    value={segDraft.fromNodeId}
+                    onChange={(e) => setSegDraft({ ...segDraft, fromNodeId: e.target.value })}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    {nodes.map((n) => (
+                      <option key={n.id} value={n.id}>
+                        [{n.type}] {n.code} — {n.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="md:col-span-2">
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Titik Node Akhir (Ke)</label>
+                  <select
+                    value={segDraft.toNodeId}
+                    onChange={(e) => setSegDraft({ ...segDraft, toNodeId: e.target.value })}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    {nodes.map((n) => (
+                      <option key={n.id} value={n.id}>
+                        [{n.type}] {n.code} — {n.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="md:col-span-4">
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={segDraft.snapEndpoints}
+                      onChange={(e) => setSegDraft({ ...segDraft, snapEndpoints: e.target.checked })}
+                      className="rounded border-slate-300 text-teal-700"
+                    />
+                    Tarik otomatis ujung garis kabel agar masuk tepat ke titik koordinat node awal &amp; akhir
+                  </label>
+                </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Tipe Kabel</label>
                   <select
@@ -1134,6 +1188,15 @@ export function NetworkManagerPanel({
                         {n.lat.toFixed(6)}, {n.lng.toFixed(6)}
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap space-x-3">
+                        {onOpenNodeDetail && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenNodeDetail(n)}
+                            className="text-xs font-semibold text-slate-800 hover:text-teal-700 cursor-pointer"
+                          >
+                            {n.type === 'DC' ? 'OTB DC' : 'Sambungan'}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => openEditNode(n)}

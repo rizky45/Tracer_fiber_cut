@@ -14,6 +14,7 @@ import { BlueprintsHubPanel } from './components/BlueprintsHubPanel.tsx';
 import { CoresAnalyticsPanel } from './components/CoresAnalyticsPanel.tsx';
 import { FiberMap, type MapMode, type TileLayerStyle } from './components/FiberMap.tsx';
 import { NetworkManagerPanel } from './components/NetworkManagerPanel.tsx';
+import { NodeDetailModal } from './components/NodeDetailModal.tsx';
 import { ReportsTelegramPanel } from './components/ReportsTelegramPanel.tsx';
 import { TracerSidebar } from './components/TracerSidebar.tsx';
 import { UsersPanel } from './components/UsersPanel.tsx';
@@ -25,13 +26,16 @@ import type {
   BackboneRoute,
   BootstrapData,
   CableSegment,
+  CoreSplice,
   CoreStatus,
+  DcOtb,
   FiberCore,
   FiberCutEvent,
   IncidentStatus,
   LatLngPoint,
   NetworkNode,
   NodeType,
+  SpliceStatus,
   TelegramConfigPublic,
   TraceDirection,
   TraceResult,
@@ -50,6 +54,9 @@ export default function App() {
   const [segments, setSegments] = useState<CableSegment[]>([]);
   const [routes, setRoutes] = useState<BackboneRoute[]>([]);
   const [cores, setCores] = useState<FiberCore[]>([]);
+  const [splices, setSplices] = useState<CoreSplice[]>([]);
+  const [otbs, setOtbs] = useState<DcOtb[]>([]);
+  const [activeNodeDetailId, setActiveNodeDetailId] = useState<string | null>(null);
   const [incidents, setIncidents] = useState<FiberCutEvent[]>([]);
   const [telegram, setTelegram] = useState<TelegramConfigPublic>({
     configured: false,
@@ -81,6 +88,8 @@ export default function App() {
   const [draftPoints, setDraftPoints] = useState<LatLngPoint[]>([]);
   const [draftNodePoint, setDraftNodePoint] = useState<LatLngPoint | null>(null);
   const [editingSegment, setEditingSegment] = useState<CableSegment | null>(null);
+  const [editFromNodeId, setEditFromNodeId] = useState<string>('');
+  const [editToNodeId, setEditToNodeId] = useState<string>('');
   const [draftHistory, setDraftHistory] = useState<LatLngPoint[][]>([]);
   const [savingPath, setSavingPath] = useState(false);
   const [segCode, setSegCode] = useState('');
@@ -111,6 +120,8 @@ export default function App() {
       setSegments(data.segments);
       setRoutes(data.routes);
       setCores(data.cores);
+      setSplices(data.splices ?? []);
+      setOtbs(data.otbs ?? []);
       setIncidents(data.incidents);
       setTelegram(data.telegram);
       if (data.nodes.length > 0 && !originNodeId) {
@@ -256,6 +267,8 @@ export default function App() {
       setView('map');
       setMapMode('edit_segment');
       setEditingSegment(seg);
+      setEditFromNodeId(seg.fromNodeId);
+      setEditToNodeId(seg.toNodeId);
       setDraftPoints(seg.points.map((p) => ({ lat: p.lat, lng: p.lng })));
       setDraftHistory([]);
       setDraftNodePoint(null);
@@ -265,14 +278,40 @@ export default function App() {
     [handleFocusCoords, showToast]
   );
 
-  const handleUpdateDraftPoint = useCallback((index: number, pt: LatLngPoint) => {
+  const handleUpdateDraftPoint = useCallback(
+    (index: number, pt: LatLngPoint, snappedNode?: NetworkNode) => {
+      setDraftPoints((prev) => {
+        setDraftHistory((h) => [...h.slice(-24), prev]);
+        const next = [...prev];
+        if (index >= 0 && index < next.length) next[index] = pt;
+        if (snappedNode) {
+          if (index === 0) {
+            setEditFromNodeId(snappedNode.id);
+          } else if (index === prev.length - 1) {
+            setEditToNodeId(snappedNode.id);
+          }
+          showToast('ok', `Ujung kabel masuk otomatis ke node ${snappedNode.code}.`);
+        }
+        return next;
+      });
+    },
+    [showToast]
+  );
+
+  const handleSnapDraftEndpointsToNodes = useCallback(() => {
+    const fromN = nodes.find((n) => n.id === editFromNodeId);
+    const toN = nodes.find((n) => n.id === editToNodeId);
+    if (!fromN || !toN) return;
     setDraftPoints((prev) => {
+      if (prev.length < 2) return prev;
       setDraftHistory((h) => [...h.slice(-24), prev]);
       const next = [...prev];
-      if (index >= 0 && index < next.length) next[index] = pt;
+      next[0] = { lat: fromN.lat, lng: fromN.lng };
+      next[next.length - 1] = { lat: toN.lat, lng: toN.lng };
       return next;
     });
-  }, []);
+    showToast('ok', `Ujung jalur ditarik ke ${fromN.code} dan ${toN.code}.`);
+  }, [nodes, editFromNodeId, editToNodeId, showToast]);
 
   const handleInsertDraftPoint = useCallback((afterIndex: number, pt: LatLngPoint) => {
     setDraftPoints((prev) => {
@@ -303,6 +342,8 @@ export default function App() {
   const cancelEditSegmentPath = useCallback(() => {
     setMapMode('view');
     setEditingSegment(null);
+    setEditFromNodeId('');
+    setEditToNodeId('');
     setDraftPoints([]);
     setDraftHistory([]);
   }, []);
@@ -313,13 +354,22 @@ export default function App() {
       showToast('err', 'Jalur kabel minimal harus memiliki 2 titik koordinat.');
       return;
     }
+    if (!editFromNodeId || !editToNodeId || editFromNodeId === editToNodeId) {
+      showToast('err', 'Node awal dan node akhir harus valid dan tidak boleh sama.');
+      return;
+    }
     setSavingPath(true);
     try {
       const updated = await apiRequest<{ lengthKm?: number; pointsCount?: number }>(
         `/api/segments/${editingSegment.id}`,
         {
           method: 'PUT',
-          body: JSON.stringify({ points: draftPoints }),
+          body: JSON.stringify({
+            fromNodeId: editFromNodeId,
+            toNodeId: editToNodeId,
+            points: draftPoints,
+            snapEndpoints: true,
+          }),
         }
       );
       await loadBootstrap();
@@ -329,7 +379,7 @@ export default function App() {
           : draftLengthKm + Number(editingSegment.slackKm || 0);
       showToast(
         'ok',
-        `Jalur ${editingSegment.code} disimpan ke database (${draftPoints.length} titik · ${totalKm.toFixed(3)} KM).`
+        `Jalur ${editingSegment.code} disimpan & ujung terpasang ke node (${draftPoints.length} titik · ${totalKm.toFixed(3)} KM).`
       );
       cancelEditSegmentPath();
     } catch (err) {
@@ -338,6 +388,29 @@ export default function App() {
       setSavingPath(false);
     }
   };
+
+  const handleSplitSegmentAtNode = useCallback(
+    async (seg: CableSegment, node: NetworkNode) => {
+      try {
+        const res = await apiRequest<{
+          firstSegment: { code: string };
+          secondSegment: { code: string };
+        }>(`/api/segments/${seg.id}/split`, {
+          method: 'POST',
+          body: JSON.stringify({ nodeId: node.id }),
+        });
+        await loadBootstrap();
+        showToast(
+          'ok',
+          `Segmen ${seg.code} dipecah di ${node.code} menjadi ${res.firstSegment.code} & ${res.secondSegment.code}.`
+        );
+      } catch (err) {
+        showToast('err', err instanceof Error ? err.message : 'Gagal memecah segmen kabel.');
+        throw err;
+      }
+    },
+    [loadBootstrap, showToast]
+  );
 
   const handleSaveManualSegment = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -911,8 +984,71 @@ export default function App() {
                     </div>
                   </div>
 
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[10px] font-medium text-slate-600 mb-0.5">Node Awal (Dari)</label>
+                      <select
+                        value={editFromNodeId}
+                        onChange={(e) => {
+                          const nextId = e.target.value;
+                          setEditFromNodeId(nextId);
+                          const n = nodes.find((x) => x.id === nextId);
+                          if (n) {
+                            setDraftPoints((prev) => {
+                              if (prev.length < 2) return prev;
+                              const next = [...prev];
+                              next[0] = { lat: n.lat, lng: n.lng };
+                              return next;
+                            });
+                          }
+                        }}
+                        className="w-full px-2 py-1 text-xs border border-slate-300 rounded-lg bg-white"
+                      >
+                        {nodes.map((n) => (
+                          <option key={n.id} value={n.id}>
+                            [{n.type}] {n.code}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-medium text-slate-600 mb-0.5">Node Akhir (Ke)</label>
+                      <select
+                        value={editToNodeId}
+                        onChange={(e) => {
+                          const nextId = e.target.value;
+                          setEditToNodeId(nextId);
+                          const n = nodes.find((x) => x.id === nextId);
+                          if (n) {
+                            setDraftPoints((prev) => {
+                              if (prev.length < 2) return prev;
+                              const next = [...prev];
+                              next[next.length - 1] = { lat: n.lat, lng: n.lng };
+                              return next;
+                            });
+                          }
+                        }}
+                        className="w-full px-2 py-1 text-xs border border-slate-300 rounded-lg bg-white"
+                      >
+                        {nodes.map((n) => (
+                          <option key={n.id} value={n.id}>
+                            [{n.type}] {n.code}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleSnapDraftEndpointsToNodes}
+                    className="w-full px-2.5 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg cursor-pointer"
+                  >
+                    Tarik Otomatis Kedua Ujung ke Titik Node
+                  </button>
+
                   <p className="text-xs text-slate-500 leading-relaxed">
-                    Geser titik bulat untuk memindahkan jalur. Klik/geser tanda <strong>+</strong> di tengah garis untuk menambah belokan. Klik kanan titik untuk menghapus.
+                    Geser ujung kabel mendekati node agar menempel otomatis. Klik/geser <strong>+</strong> untuk tambah belokan, klik kanan titik untuk hapus.
                   </p>
 
                   <div className="flex items-center gap-2">
@@ -970,6 +1106,8 @@ export default function App() {
               <FiberMap
                 nodes={nodes}
                 segments={segments}
+                splices={splices}
+                otbs={otbs}
                 activeChainSegmentIds={view === 'trace' ? activeChainSegmentIds : []}
                 originNodeId={view === 'trace' ? originNodeId : null}
                 traceResult={view === 'trace' ? traceResult : null}
@@ -1004,6 +1142,10 @@ export default function App() {
                   setView('trace');
                 }}
                 onEditSegmentPath={startEditSegmentPath}
+                onOpenNodeDetail={(n) => setActiveNodeDetailId(n.id)}
+                onSplitSegmentAtNode={(seg, node) => {
+                  void handleSplitSegmentAtNode(seg, node);
+                }}
                 onUpdateDraftPoint={handleUpdateDraftPoint}
                 onInsertDraftPoint={handleInsertDraftPoint}
                 onDeleteDraftPoint={handleDeleteDraftPoint}
@@ -1082,6 +1224,7 @@ export default function App() {
                 }
               }}
               onEditSegmentPath={startEditSegmentPath}
+              onOpenNodeDetail={(n) => setActiveNodeDetailId(n.id)}
               onCreateRoute={async (payload) => {
                 await apiRequest('/api/routes', {
                   method: 'POST',
@@ -1227,6 +1370,130 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {/* Node Detail Modal: JB/ODC Core Splicing Matrix & DC OTB Management */}
+      {activeNodeDetailId &&
+        (() => {
+          const detailNode = nodes.find((n) => n.id === activeNodeDetailId);
+          if (!detailNode) return null;
+          return (
+            <NodeDetailModal
+              node={detailNode}
+              nodes={nodes}
+              segments={segments}
+              cores={cores}
+              splices={splices}
+              otbs={otbs}
+              onClose={() => setActiveNodeDetailId(null)}
+              onSplitSegmentAtNode={handleSplitSegmentAtNode}
+              onCreateSplice={async (payload: {
+                nodeId: string;
+                segmentAId: string;
+                coreANumber: number;
+                segmentBId: string;
+                coreBNumber: number;
+                trayNumber: number;
+                status: SpliceStatus;
+                lossDb: number | null;
+                notes: string;
+              }) => {
+                try {
+                  await apiRequest('/api/splices', {
+                    method: 'POST',
+                    body: JSON.stringify(payload),
+                  });
+                  await loadBootstrap();
+                  showToast('ok', `Sambungan Core ${payload.coreANumber} ⟷ ${payload.coreBNumber} disimpan.`);
+                } catch (err) {
+                  showToast('err', err instanceof Error ? err.message : 'Gagal menyimpan sambungan.');
+                  throw err;
+                }
+              }}
+              onAutoSplice={async (payload) => {
+                try {
+                  const res = await apiRequest<{ createdCount: number }>('/api/splices/auto', {
+                    method: 'POST',
+                    body: JSON.stringify(payload),
+                  });
+                  await loadBootstrap();
+                  showToast('ok', `Auto-sambung selesai: +${res.createdCount} core ditambahkan.`);
+                } catch (err) {
+                  showToast('err', err instanceof Error ? err.message : 'Gagal auto-sambung core.');
+                  throw err;
+                }
+              }}
+              onUpdateSplice={async (id, patch) => {
+                try {
+                  await apiRequest(`/api/splices/${id}`, {
+                    method: 'PUT',
+                    body: JSON.stringify(patch),
+                  });
+                  await loadBootstrap();
+                  showToast('ok', 'Status sambungan core diperbarui.');
+                } catch (err) {
+                  showToast('err', err instanceof Error ? err.message : 'Gagal memperbarui sambungan.');
+                }
+              }}
+              onDeleteSplice={async (id) => {
+                try {
+                  await apiRequest(`/api/splices/${id}`, { method: 'DELETE' });
+                  await loadBootstrap();
+                  showToast('ok', 'Sambungan core dihapus.');
+                } catch (err) {
+                  showToast('err', err instanceof Error ? err.message : 'Gagal menghapus sambungan.');
+                }
+              }}
+              onCreateOtb={async (payload) => {
+                try {
+                  await apiRequest('/api/otbs', {
+                    method: 'POST',
+                    body: JSON.stringify(payload),
+                  });
+                  await loadBootstrap();
+                  showToast('ok', `OTB ${payload.code} ditambahkan ke ${detailNode.code}.`);
+                } catch (err) {
+                  showToast('err', err instanceof Error ? err.message : 'Gagal menambahkan OTB.');
+                  throw err;
+                }
+              }}
+              onUpdateOtb={async (id, patch) => {
+                try {
+                  await apiRequest(`/api/otbs/${id}`, {
+                    method: 'PUT',
+                    body: JSON.stringify(patch),
+                  });
+                  await loadBootstrap();
+                  showToast('ok', 'Data OTB diperbarui.');
+                } catch (err) {
+                  showToast('err', err instanceof Error ? err.message : 'Gagal memperbarui OTB.');
+                  throw err;
+                }
+              }}
+              onDeleteOtb={async (id) => {
+                try {
+                  await apiRequest(`/api/otbs/${id}`, { method: 'DELETE' });
+                  await loadBootstrap();
+                  showToast('ok', 'OTB dihapus.');
+                } catch (err) {
+                  showToast('err', err instanceof Error ? err.message : 'Gagal menghapus OTB.');
+                }
+              }}
+              onUpdateCore={async (coreId, patch) => {
+                try {
+                  await apiRequest(`/api/cores/${coreId}`, {
+                    method: 'PUT',
+                    body: JSON.stringify(patch),
+                  });
+                  await loadBootstrap();
+                  showToast('ok', 'Data core OTB diperbarui.');
+                } catch (err) {
+                  showToast('err', err instanceof Error ? err.message : 'Gagal memperbarui core.');
+                  throw err;
+                }
+              }}
+            />
+          );
+        })()}
     </div>
   );
 }

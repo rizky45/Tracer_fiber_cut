@@ -7,6 +7,7 @@ const {
   calculatePolylineLengthKm,
   getFiberColorInfo,
   haversineKm,
+  splitPolylineAtNode,
   traceOtdrCutAlongChain,
 } = require('./services/geoService');
 const { sendTelegramMessage } = require('./services/telegramService');
@@ -32,6 +33,38 @@ const ALLOWED_NODE_TYPES = new Set(['DC', 'OLT', 'ODC', 'JB', 'SHELTER', 'CABANG
 const ALLOWED_SEG_STATUS = new Set(['active', 'warning', 'cut', 'maintenance']);
 const ALLOWED_CORE_STATUS = new Set(['active', 'spare', 'cut', 'reserved', 'damaged']);
 const ALLOWED_INCIDENT_STATUS = new Set(['open', 'dispatch', 'splicing', 'resolved']);
+const ALLOWED_SPLICE_STATUS = new Set(['spliced', 'passthrough', 'drop', 'cut', 'spare']);
+
+function mapSpliceRow(r) {
+  return {
+    id: String(r.id),
+    nodeId: String(r.node_id),
+    segmentAId: String(r.segment_a_id),
+    coreANumber: Number(r.core_a_number),
+    segmentBId: String(r.segment_b_id),
+    coreBNumber: Number(r.core_b_number),
+    trayNumber: Number(r.tray_number || 1),
+    status: r.status,
+    lossDb: r.loss_db === null || r.loss_db === undefined ? null : Number(r.loss_db),
+    notes: r.notes || '',
+    updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : '',
+  };
+}
+
+function mapOtbRow(r) {
+  return {
+    id: String(r.id),
+    nodeId: String(r.node_id),
+    code: r.otb_code,
+    name: r.name,
+    rackLocation: r.rack_location || '',
+    portCapacity: Number(r.port_capacity || 24),
+    linkedSegmentId: r.linked_segment_id ? String(r.linked_segment_id) : null,
+    notes: r.notes || '',
+    createdAt: r.created_at ? new Date(r.created_at).toISOString() : '',
+    updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : '',
+  };
+}
 
 function segmentColor(cableType, status) {
   if (status === 'cut') return '#dc2626';
@@ -221,6 +254,46 @@ async function ensureSessionsTable() {
       last_seen_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
       INDEX idx_sessions_user (user_id),
       INDEX idx_sessions_expires (expires_at)
+    ) ENGINE=InnoDB
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS core_splices (
+      id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+      node_id INT UNSIGNED NOT NULL,
+      segment_a_id INT UNSIGNED NOT NULL,
+      core_a_number SMALLINT UNSIGNED NOT NULL,
+      segment_b_id INT UNSIGNED NOT NULL,
+      core_b_number SMALLINT UNSIGNED NOT NULL,
+      tray_number TINYINT UNSIGNED NOT NULL DEFAULT 1,
+      status ENUM('spliced', 'passthrough', 'drop', 'cut', 'spare') NOT NULL DEFAULT 'spliced',
+      loss_db DECIMAL(6, 2) NULL,
+      notes VARCHAR(255) NULL,
+      updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      INDEX idx_splice_node (node_id),
+      INDEX idx_splice_seg_a (segment_a_id, core_a_number),
+      INDEX idx_splice_seg_b (segment_b_id, core_b_number),
+      CONSTRAINT fk_splice_node FOREIGN KEY (node_id) REFERENCES network_nodes(id) ON DELETE CASCADE,
+      CONSTRAINT fk_splice_seg_a FOREIGN KEY (segment_a_id) REFERENCES cable_segments(id) ON DELETE CASCADE,
+      CONSTRAINT fk_splice_seg_b FOREIGN KEY (segment_b_id) REFERENCES cable_segments(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS dc_otbs (
+      id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+      node_id INT UNSIGNED NOT NULL,
+      otb_code VARCHAR(40) NOT NULL,
+      name VARCHAR(120) NOT NULL,
+      rack_location VARCHAR(80) NULL,
+      port_capacity SMALLINT UNSIGNED NOT NULL DEFAULT 24,
+      linked_segment_id INT UNSIGNED NULL,
+      notes VARCHAR(255) NULL,
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      UNIQUE KEY uq_node_otb_code (node_id, otb_code),
+      INDEX idx_otb_node (node_id),
+      INDEX idx_otb_segment (linked_segment_id),
+      CONSTRAINT fk_otb_node FOREIGN KEY (node_id) REFERENCES network_nodes(id) ON DELETE CASCADE,
+      CONSTRAINT fk_otb_segment FOREIGN KEY (linked_segment_id) REFERENCES cable_segments(id) ON DELETE SET NULL
     ) ENGINE=InnoDB
   `);
 }
@@ -598,7 +671,12 @@ app.get('/api/bootstrap', requireAuth, wrap(async (_req, res) => {
     resolvedAt: i.resolved_at ? new Date(i.resolved_at).toISOString() : null,
   }));
 
-  res.json({ nodes, segments, routes, cores, incidents, telegram: maskTelegramConfig(tgCfg) });
+  const [spliceRows] = await pool.query('SELECT * FROM core_splices ORDER BY node_id ASC, tray_number ASC, core_a_number ASC');
+  const [otbRows] = await pool.query('SELECT * FROM dc_otbs ORDER BY node_id ASC, otb_code ASC');
+  const splices = spliceRows.map(mapSpliceRow);
+  const otbs = otbRows.map(mapOtbRow);
+
+  res.json({ nodes, segments, routes, cores, splices, otbs, incidents, telegram: maskTelegramConfig(tgCfg) });
 }));
 
 // --- NODES CRUD ---
@@ -773,11 +851,36 @@ app.put('/api/segments/:id', requireAuth, wrap(async (req, res) => {
     };
   }
 
+  const rawFromId = req.body && req.body.fromNodeId !== undefined ? Number(req.body.fromNodeId) : Number(existing.from_node_id);
+  const rawToId = req.body && req.body.toNodeId !== undefined ? Number(req.body.toNodeId) : Number(existing.to_node_id);
+  if (!Number.isFinite(rawFromId) || !Number.isFinite(rawToId) || rawFromId <= 0 || rawToId <= 0 || rawFromId === rawToId) {
+    res.status(400).json({ error: 'Node awal dan node tujuan harus valid dan tidak boleh sama.' });
+    return;
+  }
+  const snapEndpoints = Boolean(
+    req.body && (req.body.snapEndpoints || rawFromId !== Number(existing.from_node_id) || rawToId !== Number(existing.to_node_id))
+  );
+
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
     let geoLengthKm = Number(existing.geo_length_km);
     let pointsCount = undefined;
+
+    const [nodePairRows] = await conn.execute(
+      'SELECT id, latitude, longitude FROM network_nodes WHERE id IN (?, ?)',
+      [rawFromId, rawToId]
+    );
+    const nodePairMap = new Map(
+      nodePairRows.map((n) => [Number(n.id), { lat: Number(n.latitude), lng: Number(n.longitude) }])
+    );
+    if (!nodePairMap.has(rawFromId) || !nodePairMap.has(rawToId)) {
+      await conn.rollback();
+      res.status(400).json({ error: 'Node awal atau node tujuan tidak ditemukan.' });
+      return;
+    }
+
+    let workingPoints = null;
     if (Array.isArray(req.body && req.body.points) && req.body.points.length >= 2) {
       const cleanPoints = req.body.points
         .map((p) => ({ lat: Number(p && p.lat), lng: Number(p && p.lng) }))
@@ -791,17 +894,38 @@ app.put('/api/segments/:id', requireAuth, wrap(async (req, res) => {
             p.lng <= 180
         );
       if (cleanPoints.length >= 2) {
-        geoLengthKm = calculatePolylineLengthKm(cleanPoints);
-        pointsCount = cleanPoints.length;
-        await conn.execute('DELETE FROM segment_coordinates WHERE segment_id = ?', [id]);
-        await insertSegmentCoordinates(conn, id, cleanPoints);
+        workingPoints = cleanPoints;
       }
     }
+
+    if (!workingPoints && snapEndpoints) {
+      const [existingCoords] = await conn.execute(
+        'SELECT latitude, longitude FROM segment_coordinates WHERE segment_id = ? ORDER BY seq_order ASC',
+        [id]
+      );
+      if (existingCoords.length >= 2) {
+        workingPoints = existingCoords.map((c) => ({ lat: Number(c.latitude), lng: Number(c.longitude) }));
+      }
+    }
+
+    if (workingPoints && workingPoints.length >= 2) {
+      if (snapEndpoints) {
+        const fromPt = nodePairMap.get(rawFromId);
+        const toPt = nodePairMap.get(rawToId);
+        workingPoints[0] = { lat: fromPt.lat, lng: fromPt.lng };
+        workingPoints[workingPoints.length - 1] = { lat: toPt.lat, lng: toPt.lng };
+      }
+      geoLengthKm = calculatePolylineLengthKm(workingPoints);
+      pointsCount = workingPoints.length;
+      await conn.execute('DELETE FROM segment_coordinates WHERE segment_id = ?', [id]);
+      await insertSegmentCoordinates(conn, id, workingPoints);
+    }
+
     await conn.execute(
       `UPDATE cable_segments
-       SET segment_code=?, name=?, cable_type=?, installation_type=?, cable_capacity=?, status=?, geo_length_km=?, slack_km=?, notes=?
+       SET segment_code=?, name=?, from_node_id=?, to_node_id=?, cable_type=?, installation_type=?, cable_capacity=?, status=?, geo_length_km=?, slack_km=?, notes=?
        WHERE id=?`,
-      [code, name, cableType, installationType, cableCapacity, status, geoLengthKm, slackKm, notes, id]
+      [code, name, rawFromId, rawToId, cableType, installationType, cableCapacity, status, geoLengthKm, slackKm, notes, id]
     );
 
     // Trim excess cores if capacity decreased
@@ -844,6 +968,8 @@ app.put('/api/segments/:id', requireAuth, wrap(async (req, res) => {
       id: String(id),
       code,
       name,
+      fromNodeId: String(rawFromId),
+      toNodeId: String(rawToId),
       cableCapacity,
       status,
       lengthKm: Number((geoLengthKm + slackKm).toFixed(4)),
@@ -855,6 +981,368 @@ app.put('/api/segments/:id', requireAuth, wrap(async (req, res) => {
   } finally {
     conn.release();
   }
+}));
+
+// Split an existing cable segment right at an intermediate node (e.g., JB/ODC)
+app.post('/api/segments/:id/split', requireAuth, wrap(async (req, res) => {
+  const segId = Number(req.params.id);
+  const splitNodeId = Number(req.body && req.body.nodeId);
+  if (!Number.isFinite(segId) || !Number.isFinite(splitNodeId) || splitNodeId <= 0) {
+    res.status(400).json({ error: 'ID segmen dan node pemecah wajib valid.' });
+    return;
+  }
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [segRows] = await conn.execute('SELECT * FROM cable_segments WHERE id = ? LIMIT 1', [segId]);
+    const seg = segRows[0];
+    if (!seg) {
+      await conn.rollback();
+      res.status(404).json({ error: 'Segmen tidak ditemukan.' });
+      return;
+    }
+    if (Number(seg.from_node_id) === splitNodeId || Number(seg.to_node_id) === splitNodeId) {
+      await conn.rollback();
+      res.status(400).json({ error: 'Node ini sudah menjadi titik ujung segmen tersebut.' });
+      return;
+    }
+
+    const [nodeRows] = await conn.execute('SELECT * FROM network_nodes WHERE id IN (?, ?, ?)', [
+      splitNodeId,
+      seg.from_node_id,
+      seg.to_node_id,
+    ]);
+    const nMap = new Map(nodeRows.map((n) => [Number(n.id), n]));
+    const splitNode = nMap.get(splitNodeId);
+    const fromNode = nMap.get(Number(seg.from_node_id));
+    const toNode = nMap.get(Number(seg.to_node_id));
+    if (!splitNode || !fromNode || !toNode) {
+      await conn.rollback();
+      res.status(404).json({ error: 'Node tidak ditemukan.' });
+      return;
+    }
+
+    const [coordRows] = await conn.execute(
+      'SELECT latitude, longitude FROM segment_coordinates WHERE segment_id = ? ORDER BY seq_order ASC',
+      [segId]
+    );
+    const points = coordRows.map((c) => ({ lat: Number(c.latitude), lng: Number(c.longitude) }));
+    if (points.length < 2) {
+      await conn.rollback();
+      res.status(400).json({ error: 'Segmen tidak memiliki cukup titik koordinat untuk dipecah.' });
+      return;
+    }
+
+    const split = splitPolylineAtNode(points, { lat: Number(splitNode.latitude), lng: Number(splitNode.longitude) });
+    // Snap outer endpoints to exact node centers too
+    split.firstPoints[0] = { lat: Number(fromNode.latitude), lng: Number(fromNode.longitude) };
+    split.secondPoints[split.secondPoints.length - 1] = { lat: Number(toNode.latitude), lng: Number(toNode.longitude) };
+
+    const len1 = calculatePolylineLengthKm(split.firstPoints);
+    const len2 = calculatePolylineLengthKm(split.secondPoints);
+    const halfSlack = Number((Number(seg.slack_km || 0) / 2).toFixed(4));
+
+    const firstCode = String(seg.segment_code).slice(0, 36);
+    const rawSecondCode = `${String(seg.segment_code).slice(0, 32)}-B`;
+    const [dupCheck] = await conn.execute('SELECT id FROM cable_segments WHERE segment_code = ? LIMIT 1', [rawSecondCode]);
+    const secondCode =
+      dupCheck.length > 0
+        ? `${String(seg.segment_code).slice(0, 28)}-${Date.now().toString(36).slice(-4).toUpperCase()}`
+        : rawSecondCode;
+
+    const firstName = `${fromNode.name} – ${splitNode.name}`.slice(0, 145);
+    const secondName = `${splitNode.name} – ${toNode.name}`.slice(0, 145);
+
+    await conn.execute(
+      `UPDATE cable_segments SET name=?, to_node_id=?, geo_length_km=?, slack_km=? WHERE id=?`,
+      [firstName, splitNodeId, len1, halfSlack, segId]
+    );
+    await conn.execute('DELETE FROM segment_coordinates WHERE segment_id = ?', [segId]);
+    await insertSegmentCoordinates(conn, segId, split.firstPoints);
+
+    const [insSeg] = await conn.execute(
+      `INSERT INTO cable_segments
+       (segment_code, name, from_node_id, to_node_id, cable_type, installation_type, cable_capacity, geo_length_km, slack_km, status, source_import, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        secondCode,
+        secondName,
+        splitNodeId,
+        Number(seg.to_node_id),
+        seg.cable_type,
+        seg.installation_type,
+        Number(seg.cable_capacity),
+        len2,
+        halfSlack,
+        seg.status,
+        seg.source_import || 'manual_map',
+        `Hasil pemecahan jalur dari ${seg.segment_code} di ${splitNode.code}`,
+      ]
+    );
+    const secondId = insSeg.insertId;
+    await insertSegmentCoordinates(conn, secondId, split.secondPoints);
+
+    // Clone core layout & status from original segment so both halves share the same fiber spec
+    const [origCores] = await conn.execute('SELECT * FROM fiber_cores WHERE segment_id = ? ORDER BY core_number ASC', [segId]);
+    if (origCores.length > 0) {
+      for (const c of origCores) {
+        await conn.execute(
+          `INSERT INTO fiber_cores
+           (segment_id, core_number, tube_number, tube_color, core_color, status, circuit_name, customer_or_link, attenuation_db, destination_note)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            secondId,
+            Number(c.core_number),
+            Number(c.tube_number),
+            c.tube_color,
+            c.core_color,
+            c.status,
+            c.circuit_name,
+            c.customer_or_link,
+            c.attenuation_db,
+            c.destination_note,
+          ]
+        );
+      }
+    } else {
+      await seedCoresForSegment(conn, secondId, Number(seg.cable_capacity));
+    }
+
+    // Insert second segment right next to original segment in any backbone_routes referencing segId
+    const [routeRefRows] = await conn.execute(
+      'SELECT DISTINCT route_id FROM route_segments WHERE segment_id = ?',
+      [segId]
+    );
+    for (const ref of routeRefRows) {
+      const rId = Number(ref.route_id);
+      const [rsRows] = await conn.execute(
+        'SELECT segment_id, is_reversed FROM route_segments WHERE route_id = ? ORDER BY seq_order ASC',
+        [rId]
+      );
+      const nextList = [];
+      for (const rs of rsRows) {
+        if (Number(rs.segment_id) === segId) {
+          if (Number(rs.is_reversed)) {
+            nextList.push({ segmentId: secondId, isReversed: 1 });
+            nextList.push({ segmentId: segId, isReversed: 1 });
+          } else {
+            nextList.push({ segmentId: segId, isReversed: 0 });
+            nextList.push({ segmentId: secondId, isReversed: 0 });
+          }
+        } else {
+          nextList.push({ segmentId: Number(rs.segment_id), isReversed: Number(rs.is_reversed) });
+        }
+      }
+      await conn.execute('DELETE FROM route_segments WHERE route_id = ?', [rId]);
+      for (let i = 0; i < nextList.length; i += 1) {
+        await conn.execute(
+          'INSERT INTO route_segments (route_id, segment_id, seq_order, is_reversed) VALUES (?, ?, ?, ?)',
+          [rId, nextList[i].segmentId, i + 1, nextList[i].isReversed]
+        );
+      }
+    }
+
+    await conn.commit();
+    res.status(201).json({
+      firstSegment: { id: String(segId), code: firstCode, name: firstName, lengthKm: Number((len1 + halfSlack).toFixed(4)) },
+      secondSegment: { id: String(secondId), code: secondCode, name: secondName, lengthKm: Number((len2 + halfSlack).toFixed(4)) },
+      distanceToLineKm: Number(split.distanceToLineKm.toFixed(4)),
+    });
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
+}));
+
+// --- CORE SPLICES CRUD (JB / ODC) ---
+app.post('/api/splices', requireAuth, wrap(async (req, res) => {
+  const nodeId = Number(req.body && req.body.nodeId);
+  const segmentAId = Number(req.body && req.body.segmentAId);
+  const coreANumber = Math.floor(Number(req.body && req.body.coreANumber));
+  const segmentBId = Number(req.body && req.body.segmentBId);
+  const coreBNumber = Math.floor(Number(req.body && req.body.coreBNumber));
+  const trayNumber = Math.max(1, Math.min(24, Math.floor(Number((req.body && req.body.trayNumber) || 1))));
+  const status = req.body && ALLOWED_SPLICE_STATUS.has(req.body.status) ? req.body.status : 'spliced';
+  const rawLoss = req.body ? req.body.lossDb : null;
+  const lossDb = rawLoss === null || rawLoss === '' || rawLoss === undefined ? null : Number(rawLoss);
+  const notes = String((req.body && req.body.notes) || '').trim().slice(0, 250);
+
+  if (!nodeId || !segmentAId || !segmentBId || coreANumber < 1 || coreBNumber < 1) {
+    res.status(400).json({ error: 'Node, segmen A/B, dan nomor core wajib diisi.' });
+    return;
+  }
+  if (segmentAId === segmentBId && coreANumber === coreBNumber) {
+    res.status(400).json({ error: 'Core A dan Core B tidak boleh sama.' });
+    return;
+  }
+  if (lossDb !== null && !Number.isFinite(lossDb)) {
+    res.status(400).json({ error: 'Nilai loss dB tidak valid.' });
+    return;
+  }
+
+  const [result] = await pool.execute(
+    `INSERT INTO core_splices (node_id, segment_a_id, core_a_number, segment_b_id, core_b_number, tray_number, status, loss_db, notes)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [nodeId, segmentAId, coreANumber, segmentBId, coreBNumber, trayNumber, status, lossDb, notes]
+  );
+  const [rows] = await pool.execute('SELECT * FROM core_splices WHERE id = ?', [result.insertId]);
+  res.status(201).json(mapSpliceRow(rows[0]));
+}));
+
+app.post('/api/splices/auto', requireAuth, wrap(async (req, res) => {
+  const nodeId = Number(req.body && req.body.nodeId);
+  const segmentAId = Number(req.body && req.body.segmentAId);
+  const segmentBId = Number(req.body && req.body.segmentBId);
+  const trayNumber = Math.max(1, Math.min(24, Math.floor(Number((req.body && req.body.trayNumber) || 1))));
+  const status = req.body && ALLOWED_SPLICE_STATUS.has(req.body.status) ? req.body.status : 'spliced';
+  const rawLoss = req.body ? req.body.lossDb : null;
+  const lossDb = rawLoss === null || rawLoss === '' || rawLoss === undefined ? 0.05 : Number(rawLoss);
+
+  if (!nodeId || !segmentAId || !segmentBId || segmentAId === segmentBId) {
+    res.status(400).json({ error: 'Pilih 2 segmen berbeda yang terhubung ke node ini.' });
+    return;
+  }
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [segRows] = await conn.execute(
+      'SELECT id, cable_capacity FROM cable_segments WHERE id IN (?, ?)',
+      [segmentAId, segmentBId]
+    );
+    if (segRows.length < 2) {
+      await conn.rollback();
+      res.status(404).json({ error: 'Segmen A atau B tidak ditemukan.' });
+      return;
+    }
+    const maxCores = Math.min(
+      Number(segRows[0].cable_capacity || 12),
+      Number(segRows[1].cable_capacity || 12)
+    );
+    const requestedCount = Number(req.body && req.body.count);
+    const count = Number.isFinite(requestedCount) && requestedCount > 0 ? Math.min(maxCores, Math.floor(requestedCount)) : maxCores;
+
+    let createdCount = 0;
+    for (let num = 1; num <= count; num += 1) {
+      const [exists] = await conn.execute(
+        `SELECT id FROM core_splices
+         WHERE node_id = ? AND (
+           (segment_a_id = ? AND core_a_number = ? AND segment_b_id = ? AND core_b_number = ?) OR
+           (segment_a_id = ? AND core_a_number = ? AND segment_b_id = ? AND core_b_number = ?)
+         ) LIMIT 1`,
+        [nodeId, segmentAId, num, segmentBId, num, segmentBId, num, segmentAId, num]
+      );
+      if (exists.length === 0) {
+        await conn.execute(
+          `INSERT INTO core_splices (node_id, segment_a_id, core_a_number, segment_b_id, core_b_number, tray_number, status, loss_db, notes)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Auto-splice 1-to-1')`,
+          [nodeId, segmentAId, num, segmentBId, num, Math.ceil(num / 12) || trayNumber, status, Number.isFinite(lossDb) ? lossDb : null]
+        );
+        createdCount += 1;
+      }
+    }
+    await conn.commit();
+    res.status(201).json({ ok: true, createdCount });
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
+}));
+
+app.put('/api/splices/:id', requireAuth, wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  const [rows] = await pool.execute('SELECT * FROM core_splices WHERE id = ? LIMIT 1', [id]);
+  const existing = rows[0];
+  if (!existing) {
+    res.status(404).json({ error: 'Data sambungan core tidak ditemukan.' });
+    return;
+  }
+  const segmentAId = req.body && req.body.segmentAId !== undefined ? Number(req.body.segmentAId) : Number(existing.segment_a_id);
+  const coreANumber = req.body && req.body.coreANumber !== undefined ? Math.max(1, Math.floor(Number(req.body.coreANumber))) : Number(existing.core_a_number);
+  const segmentBId = req.body && req.body.segmentBId !== undefined ? Number(req.body.segmentBId) : Number(existing.segment_b_id);
+  const coreBNumber = req.body && req.body.coreBNumber !== undefined ? Math.max(1, Math.floor(Number(req.body.coreBNumber))) : Number(existing.core_b_number);
+  const trayNumber = req.body && req.body.trayNumber !== undefined ? Math.max(1, Math.min(24, Math.floor(Number(req.body.trayNumber)))) : Number(existing.tray_number);
+  const status = req.body && ALLOWED_SPLICE_STATUS.has(req.body.status) ? req.body.status : existing.status;
+  const rawLoss = req.body && req.body.lossDb !== undefined ? req.body.lossDb : existing.loss_db;
+  const lossDb = rawLoss === null || rawLoss === '' || rawLoss === undefined ? null : Number(rawLoss);
+  const notes = req.body && req.body.notes !== undefined ? String(req.body.notes).trim().slice(0, 250) : existing.notes || '';
+
+  await pool.execute(
+    `UPDATE core_splices
+     SET segment_a_id=?, core_a_number=?, segment_b_id=?, core_b_number=?, tray_number=?, status=?, loss_db=?, notes=?
+     WHERE id=?`,
+    [segmentAId, coreANumber, segmentBId, coreBNumber, trayNumber, status, Number.isFinite(lossDb) ? lossDb : null, notes, id]
+  );
+  const [updated] = await pool.execute('SELECT * FROM core_splices WHERE id = ?', [id]);
+  res.json(mapSpliceRow(updated[0]));
+}));
+
+app.delete('/api/splices/:id', requireAuth, wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  await pool.execute('DELETE FROM core_splices WHERE id = ?', [id]);
+  res.json({ ok: true });
+}));
+
+// --- DC OTBs CRUD ---
+app.post('/api/otbs', requireAuth, wrap(async (req, res) => {
+  const nodeId = Number(req.body && req.body.nodeId);
+  const code = String((req.body && req.body.code) || '').trim().toUpperCase().slice(0, 40);
+  const name = String((req.body && req.body.name) || '').trim().slice(0, 120);
+  const rackLocation = String((req.body && req.body.rackLocation) || '').trim().slice(0, 80);
+  const portCapacity = Math.min(288, Math.max(2, Math.floor(Number((req.body && req.body.portCapacity) || 24))));
+  const rawSeg = req.body ? req.body.linkedSegmentId : null;
+  const linkedSegmentId = rawSeg !== null && rawSeg !== '' && rawSeg !== undefined ? Number(rawSeg) : null;
+  const notes = String((req.body && req.body.notes) || '').trim().slice(0, 250);
+
+  if (!nodeId || !code || !name) {
+    res.status(400).json({ error: 'Node DC, kode OTB, dan nama OTB wajib diisi.' });
+    return;
+  }
+
+  const [result] = await pool.execute(
+    `INSERT INTO dc_otbs (node_id, otb_code, name, rack_location, port_capacity, linked_segment_id, notes)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [nodeId, code, name, rackLocation, portCapacity, linkedSegmentId, notes]
+  );
+  const [rows] = await pool.execute('SELECT * FROM dc_otbs WHERE id = ?', [result.insertId]);
+  res.status(201).json(mapOtbRow(rows[0]));
+}));
+
+app.put('/api/otbs/:id', requireAuth, wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  const [rows] = await pool.execute('SELECT * FROM dc_otbs WHERE id = ? LIMIT 1', [id]);
+  const existing = rows[0];
+  if (!existing) {
+    res.status(404).json({ error: 'OTB tidak ditemukan.' });
+    return;
+  }
+  const code = req.body && req.body.code ? String(req.body.code).trim().toUpperCase().slice(0, 40) : existing.otb_code;
+  const name = req.body && req.body.name ? String(req.body.name).trim().slice(0, 120) : existing.name;
+  const rackLocation = req.body && req.body.rackLocation !== undefined ? String(req.body.rackLocation).trim().slice(0, 80) : existing.rack_location || '';
+  const portCapacity = req.body && req.body.portCapacity !== undefined
+    ? Math.min(288, Math.max(2, Math.floor(Number(req.body.portCapacity) || 24)))
+    : Number(existing.port_capacity);
+  const rawSeg = req.body && req.body.linkedSegmentId !== undefined ? req.body.linkedSegmentId : existing.linked_segment_id;
+  const linkedSegmentId = rawSeg !== null && rawSeg !== '' && rawSeg !== undefined ? Number(rawSeg) : null;
+  const notes = req.body && req.body.notes !== undefined ? String(req.body.notes).trim().slice(0, 250) : existing.notes || '';
+
+  await pool.execute(
+    `UPDATE dc_otbs SET otb_code=?, name=?, rack_location=?, port_capacity=?, linked_segment_id=?, notes=? WHERE id=?`,
+    [code, name, rackLocation, portCapacity, linkedSegmentId, notes, id]
+  );
+  const [updated] = await pool.execute('SELECT * FROM dc_otbs WHERE id = ?', [id]);
+  res.json(mapOtbRow(updated[0]));
+}));
+
+app.delete('/api/otbs/:id', requireAuth, wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  await pool.execute('DELETE FROM dc_otbs WHERE id = ?', [id]);
+  res.json({ ok: true });
 }));
 
 app.delete('/api/segments/:id', requireAuth, wrap(async (req, res) => {

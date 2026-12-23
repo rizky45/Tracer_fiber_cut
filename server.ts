@@ -7,19 +7,23 @@ import { createServer as createViteServer } from 'vite';
 import {
   calculatePolylineLengthKm,
   getFiberColorInfo,
+  splitPolylineAtNode,
   traceOtdrCutAlongChain,
 } from './src/lib/geo.ts';
 import type {
   AppUserPublic,
   BackboneRoute,
   CableSegment,
+  CoreSplice,
   CoreStatus,
+  DcOtb,
   FiberCore,
   FiberCutEvent,
   IncidentStatus,
   NetworkNode,
   NodeType,
   SegmentStatus,
+  SpliceStatus,
   TraceDirection,
   UserRole,
 } from './src/types.ts';
@@ -787,6 +791,111 @@ const incidents: FiberCutEvent[] = [
   },
 ];
 
+// Initial seeded core splices inside JB & ODC nodes for preview
+const ALLOWED_SPLICE_STATUS: ReadonlySet<SpliceStatus> = new Set([
+  'spliced',
+  'passthrough',
+  'drop',
+  'cut',
+  'spare',
+]);
+
+const splices: CoreSplice[] = [
+  {
+    id: 'spl-001',
+    nodeId: 'node-jb-sudirman',
+    segmentAId: 'seg-a-jb1',
+    coreANumber: 1,
+    segmentBId: 'seg-jb1-odc1',
+    coreBNumber: 1,
+    trayNumber: 1,
+    status: 'spliced',
+    lossDb: 0.04,
+    notes: 'Backbone Utama DC Kuningan – ODC Senayan',
+    updatedAt: '2026-12-20T09:00:00Z',
+  },
+  {
+    id: 'spl-002',
+    nodeId: 'node-jb-sudirman',
+    segmentAId: 'seg-a-jb1',
+    coreANumber: 2,
+    segmentBId: 'seg-jb1-odc1',
+    coreBNumber: 2,
+    trayNumber: 1,
+    status: 'spliced',
+    lossDb: 0.05,
+    notes: 'Backbone Utama Pair (RX)',
+    updatedAt: '2026-12-20T09:00:00Z',
+  },
+  {
+    id: 'spl-003',
+    nodeId: 'node-jb-sudirman',
+    segmentAId: 'seg-a-jb1',
+    coreANumber: 3,
+    segmentBId: 'seg-jb1-odc1',
+    coreBNumber: 3,
+    trayNumber: 1,
+    status: 'passthrough',
+    lossDb: 0.02,
+    notes: 'Express menuju Bintaro',
+    updatedAt: '2026-12-20T09:00:00Z',
+  },
+  {
+    id: 'spl-004',
+    nodeId: 'node-jb-cawang',
+    segmentAId: 'seg-tbt-cwg',
+    coreANumber: 1,
+    segmentBId: 'seg-cwg-klm',
+    coreBNumber: 1,
+    trayNumber: 1,
+    status: 'spliced',
+    lossDb: 0.06,
+    notes: 'Cabang Kalimalang Core 1',
+    updatedAt: '2026-12-20T09:10:00Z',
+  },
+  {
+    id: 'spl-005',
+    nodeId: 'node-jb-cawang',
+    segmentAId: 'seg-tbt-cwg',
+    coreANumber: 3,
+    segmentBId: 'seg-cwg-pgd',
+    coreBNumber: 1,
+    trayNumber: 1,
+    status: 'drop',
+    lossDb: 0.09,
+    notes: 'Percabangan ke Shelter Pondok Gede',
+    updatedAt: '2026-12-20T09:10:00Z',
+  },
+];
+
+// Initial seeded OTB units inside DC nodes for preview
+const otbs: DcOtb[] = [
+  {
+    id: 'otb-001',
+    nodeId: 'node-dc-kuningan',
+    code: 'OTB-BARAT-01',
+    name: 'OTB Feeder Barat (Semanggi)',
+    rackLocation: 'Rack A1 · U12–U15',
+    portCapacity: 48,
+    linkedSegmentId: 'seg-a-jb1',
+    notes: 'Terminasi utama kabel Feeder Duct 48C arah JB Semanggi & Senayan',
+    createdAt: '2026-12-01T10:00:00Z',
+    updatedAt: '2026-12-20T10:00:00Z',
+  },
+  {
+    id: 'otb-002',
+    nodeId: 'node-dc-kuningan',
+    code: 'OTB-TIMUR-01',
+    name: 'OTB Feeder Timur (Tebet)',
+    rackLocation: 'Rack A1 · U16–U19',
+    portCapacity: 48,
+    linkedSegmentId: 'seg-dc-tbt',
+    notes: 'Terminasi kabel Feeder Duct 48C arah OLT Tebet & JB Cawang',
+    createdAt: '2026-12-01T10:05:00Z',
+    updatedAt: '2026-12-20T10:05:00Z',
+  },
+];
+
 // -----------------------------------------------------------------------------
 // Helper: Send Real Telegram Bot Notification (strictly to api.telegram.org)
 // -----------------------------------------------------------------------------
@@ -1137,6 +1246,8 @@ app.get('/api/bootstrap', requireAuth, (_req, res) => {
     segments,
     routes: freshRoutes,
     cores,
+    splices,
+    otbs,
     incidents,
     telegram: getTelegramPublic(),
   });
@@ -1364,17 +1475,42 @@ app.put('/api/segments/:id', requireAuth, (req, res) => {
     : 12;
   const applyTubeLayout = Boolean(req.body?.applyTubeLayout) && hasCoresPerTube;
 
+  const nextFromNodeId = req.body?.fromNodeId ? String(req.body.fromNodeId).trim() : existing.fromNodeId;
+  const nextToNodeId = req.body?.toNodeId ? String(req.body.toNodeId).trim() : existing.toNodeId;
+  const fromNode = nodes.find((n) => n.id === nextFromNodeId);
+  const toNode = nodes.find((n) => n.id === nextToNodeId);
+  if (!fromNode || !toNode || nextFromNodeId === nextToNodeId) {
+    res.status(400).json({ error: 'Node awal dan node tujuan harus valid dan tidak boleh sama.' });
+    return;
+  }
+
+  const snapEndpoints = Boolean(
+    req.body?.snapEndpoints || nextFromNodeId !== existing.fromNodeId || nextToNodeId !== existing.toNodeId
+  );
+
+  const finalPoints =
+    nextPoints.length >= 2
+      ? nextPoints.map((p: { lat: number; lng: number }) => ({ lat: p.lat, lng: p.lng }))
+      : existing.points.map((p) => ({ lat: p.lat, lng: p.lng }));
+
+  if (snapEndpoints && finalPoints.length >= 2) {
+    finalPoints[0] = { lat: fromNode.lat, lng: fromNode.lng };
+    finalPoints[finalPoints.length - 1] = { lat: toNode.lat, lng: toNode.lng };
+  }
+
   const updated: CableSegment = {
     ...existing,
     code: nextCode || existing.code,
     name: req.body?.name ? String(req.body.name).trim() : existing.name,
+    fromNodeId: nextFromNodeId,
+    toNodeId: nextToNodeId,
     cableType: nextCableType,
     installationType: nextInstallationType,
     cableCapacity: nextCapacity,
     status: nextStatus,
     slackKm: nextSlack,
-    points: nextPoints.length >= 2 ? nextPoints : existing.points,
-    lengthKm: Number((calculatePolylineLengthKm(nextPoints.length >= 2 ? nextPoints : existing.points) + nextSlack).toFixed(4)),
+    points: finalPoints,
+    lengthKm: Number((calculatePolylineLengthKm(finalPoints) + nextSlack).toFixed(4)),
     color:
       nextStatus === 'cut'
         ? '#dc2626'
@@ -1455,6 +1591,267 @@ app.put('/api/segments/:id', requireAuth, (req, res) => {
   res.json(updated);
 });
 
+// Split an existing cable segment right at an intermediate node (e.g., JB/ODC)
+app.post('/api/segments/:id/split', requireAuth, (req, res) => {
+  const segIdx = segments.findIndex((s) => s.id === req.params.id);
+  if (segIdx === -1) {
+    res.status(404).json({ error: 'Segmen tidak ditemukan.' });
+    return;
+  }
+  const seg = segments[segIdx];
+  const splitNodeId = String(req.body?.nodeId || '').trim();
+  const splitNode = nodes.find((n) => n.id === splitNodeId);
+  const fromNode = nodes.find((n) => n.id === seg.fromNodeId);
+  const toNode = nodes.find((n) => n.id === seg.toNodeId);
+  if (!splitNode || !fromNode || !toNode) {
+    res.status(404).json({ error: 'Node pemecah atau node ujung tidak ditemukan.' });
+    return;
+  }
+  if (seg.fromNodeId === splitNodeId || seg.toNodeId === splitNodeId) {
+    res.status(400).json({ error: 'Node ini sudah menjadi titik ujung segmen tersebut.' });
+    return;
+  }
+
+  const split = splitPolylineAtNode(seg.points, { lat: splitNode.lat, lng: splitNode.lng });
+  split.firstPoints[0] = { lat: fromNode.lat, lng: fromNode.lng };
+  split.secondPoints[split.secondPoints.length - 1] = { lat: toNode.lat, lng: toNode.lng };
+
+  const halfSlack = Number((seg.slackKm / 2).toFixed(4));
+  const rawSecondCode = `${seg.code}-B`;
+  const secondCode = segments.some((s) => s.code === rawSecondCode)
+    ? `${seg.code}-${Date.now().toString(36).slice(-3).toUpperCase()}`
+    : rawSecondCode;
+
+  const firstUpdated = makeSegment({
+    ...seg,
+    name: `${fromNode.name} – ${splitNode.name}`,
+    toNodeId: splitNodeId,
+    points: split.firstPoints,
+    slackKm: halfSlack,
+  });
+  segments[segIdx] = firstUpdated;
+
+  const secondSeg = makeSegment({
+    id: uid('seg'),
+    code: secondCode,
+    name: `${splitNode.name} – ${toNode.name}`,
+    fromNodeId: splitNodeId,
+    toNodeId: seg.toNodeId,
+    points: split.secondPoints,
+    slackKm: halfSlack,
+    cableCapacity: seg.cableCapacity,
+    cableType: seg.cableType,
+    installationType: seg.installationType,
+    status: seg.status,
+    color: seg.color,
+    notes: `Hasil pemecahan jalur dari ${seg.code} di ${splitNode.code}`,
+  });
+  segments.push(secondSeg);
+
+  const origCores = cores.filter((c) => c.segmentId === seg.id);
+  for (const c of origCores) {
+    cores.push({
+      ...c,
+      id: `core-${secondSeg.id}-${c.coreNumber}`,
+      segmentId: secondSeg.id,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  for (const r of routes) {
+    const pos = r.segmentIds.indexOf(seg.id);
+    if (pos !== -1) {
+      r.segmentIds.splice(pos + 1, 0, secondSeg.id);
+      r.totalLengthKm = computeRouteLength(r.segmentIds);
+    }
+  }
+
+  res.status(201).json({
+    firstSegment: firstUpdated,
+    secondSegment: secondSeg,
+    distanceToLineKm: Number(split.distanceToLineKm.toFixed(4)),
+  });
+});
+
+// --- CORE SPLICES CRUD (JB / ODC) ---
+app.post('/api/splices', requireAuth, (req, res) => {
+  const nodeId = String(req.body?.nodeId || '').trim();
+  const segmentAId = String(req.body?.segmentAId || '').trim();
+  const coreANumber = Math.floor(Number(req.body?.coreANumber));
+  const segmentBId = String(req.body?.segmentBId || '').trim();
+  const coreBNumber = Math.floor(Number(req.body?.coreBNumber));
+  const trayNumber = Math.max(1, Math.min(24, Math.floor(Number(req.body?.trayNumber || 1))));
+  const status = ALLOWED_SPLICE_STATUS.has(req.body?.status) ? (req.body.status as SpliceStatus) : 'spliced';
+  const rawLoss = req.body?.lossDb;
+  const lossDb = rawLoss === null || rawLoss === '' || rawLoss === undefined ? null : Number(rawLoss);
+  const notes = String(req.body?.notes || '').trim().slice(0, 250);
+
+  if (!nodeId || !segmentAId || !segmentBId || coreANumber < 1 || coreBNumber < 1) {
+    res.status(400).json({ error: 'Node, segmen A/B, dan nomor core wajib diisi.' });
+    return;
+  }
+  if (segmentAId === segmentBId && coreANumber === coreBNumber) {
+    res.status(400).json({ error: 'Core A dan Core B tidak boleh sama.' });
+    return;
+  }
+  const entry: CoreSplice = {
+    id: uid('spl'),
+    nodeId,
+    segmentAId,
+    coreANumber,
+    segmentBId,
+    coreBNumber,
+    trayNumber,
+    status,
+    lossDb: lossDb !== null && Number.isFinite(lossDb) ? lossDb : null,
+    notes,
+    updatedAt: new Date().toISOString(),
+  };
+  splices.push(entry);
+  res.status(201).json(entry);
+});
+
+app.post('/api/splices/auto', requireAuth, (req, res) => {
+  const nodeId = String(req.body?.nodeId || '').trim();
+  const segmentAId = String(req.body?.segmentAId || '').trim();
+  const segmentBId = String(req.body?.segmentBId || '').trim();
+  const trayNumber = Math.max(1, Math.min(24, Math.floor(Number(req.body?.trayNumber || 1))));
+  const status = ALLOWED_SPLICE_STATUS.has(req.body?.status) ? (req.body.status as SpliceStatus) : 'spliced';
+  const rawLoss = req.body?.lossDb;
+  const lossDb = rawLoss === null || rawLoss === '' || rawLoss === undefined ? 0.05 : Number(rawLoss);
+
+  const segA = segments.find((s) => s.id === segmentAId);
+  const segB = segments.find((s) => s.id === segmentBId);
+  if (!nodeId || !segA || !segB || segmentAId === segmentBId) {
+    res.status(400).json({ error: 'Pilih 2 segmen berbeda yang terhubung ke node ini.' });
+    return;
+  }
+  const maxCores = Math.min(segA.cableCapacity, segB.cableCapacity);
+  const requested = Number(req.body?.count);
+  const count = Number.isFinite(requested) && requested > 0 ? Math.min(maxCores, Math.floor(requested)) : maxCores;
+  let createdCount = 0;
+
+  for (let num = 1; num <= count; num += 1) {
+    const exists = splices.some(
+      (sp) =>
+        sp.nodeId === nodeId &&
+        ((sp.segmentAId === segmentAId && sp.coreANumber === num && sp.segmentBId === segmentBId && sp.coreBNumber === num) ||
+          (sp.segmentAId === segmentBId && sp.coreANumber === num && sp.segmentBId === segmentAId && sp.coreBNumber === num))
+    );
+    if (!exists) {
+      splices.push({
+        id: uid('spl'),
+        nodeId,
+        segmentAId,
+        coreANumber: num,
+        segmentBId,
+        coreBNumber: num,
+        trayNumber: Math.ceil(num / 12) || trayNumber,
+        status,
+        lossDb: Number.isFinite(lossDb) ? lossDb : null,
+        notes: 'Auto-splice 1-to-1',
+        updatedAt: new Date().toISOString(),
+      });
+      createdCount += 1;
+    }
+  }
+  res.status(201).json({ ok: true, createdCount });
+});
+
+app.put('/api/splices/:id', requireAuth, (req, res) => {
+  const idx = splices.findIndex((sp) => sp.id === req.params.id);
+  if (idx === -1) {
+    res.status(404).json({ error: 'Data sambungan core tidak ditemukan.' });
+    return;
+  }
+  const ex = splices[idx];
+  const rawLoss = req.body?.lossDb !== undefined ? req.body.lossDb : ex.lossDb;
+  const lossDb = rawLoss === null || rawLoss === '' || rawLoss === undefined ? null : Number(rawLoss);
+  const updated: CoreSplice = {
+    ...ex,
+    segmentAId: req.body?.segmentAId ? String(req.body.segmentAId) : ex.segmentAId,
+    coreANumber: req.body?.coreANumber !== undefined ? Math.max(1, Math.floor(Number(req.body.coreANumber))) : ex.coreANumber,
+    segmentBId: req.body?.segmentBId ? String(req.body.segmentBId) : ex.segmentBId,
+    coreBNumber: req.body?.coreBNumber !== undefined ? Math.max(1, Math.floor(Number(req.body.coreBNumber))) : ex.coreBNumber,
+    trayNumber: req.body?.trayNumber !== undefined ? Math.max(1, Math.min(24, Math.floor(Number(req.body.trayNumber)))) : ex.trayNumber,
+    status: ALLOWED_SPLICE_STATUS.has(req.body?.status) ? (req.body.status as SpliceStatus) : ex.status,
+    lossDb: lossDb !== null && Number.isFinite(lossDb) ? lossDb : null,
+    notes: req.body?.notes !== undefined ? String(req.body.notes).trim().slice(0, 250) : ex.notes,
+    updatedAt: new Date().toISOString(),
+  };
+  splices[idx] = updated;
+  res.json(updated);
+});
+
+app.delete('/api/splices/:id', requireAuth, (req, res) => {
+  const idx = splices.findIndex((sp) => sp.id === req.params.id);
+  if (idx !== -1) splices.splice(idx, 1);
+  res.json({ ok: true });
+});
+
+// --- DC OTBs CRUD ---
+app.post('/api/otbs', requireAuth, (req, res) => {
+  const nodeId = String(req.body?.nodeId || '').trim();
+  const code = String(req.body?.code || '').trim().toUpperCase().slice(0, 40);
+  const name = String(req.body?.name || '').trim().slice(0, 120);
+  const rackLocation = String(req.body?.rackLocation || '').trim().slice(0, 80);
+  const portCapacity = Math.min(288, Math.max(2, Math.floor(Number(req.body?.portCapacity || 24))));
+  const rawSeg = req.body?.linkedSegmentId;
+  const linkedSegmentId = rawSeg ? String(rawSeg).trim() : null;
+  const notes = String(req.body?.notes || '').trim().slice(0, 250);
+
+  if (!nodeId || !code || !name) {
+    res.status(400).json({ error: 'Node DC, kode OTB, dan nama OTB wajib diisi.' });
+    return;
+  }
+  const now = new Date().toISOString();
+  const otb: DcOtb = {
+    id: uid('otb'),
+    nodeId,
+    code,
+    name,
+    rackLocation,
+    portCapacity,
+    linkedSegmentId,
+    notes,
+    createdAt: now,
+    updatedAt: now,
+  };
+  otbs.push(otb);
+  res.status(201).json(otb);
+});
+
+app.put('/api/otbs/:id', requireAuth, (req, res) => {
+  const idx = otbs.findIndex((o) => o.id === req.params.id);
+  if (idx === -1) {
+    res.status(404).json({ error: 'OTB tidak ditemukan.' });
+    return;
+  }
+  const ex = otbs[idx];
+  const updated: DcOtb = {
+    ...ex,
+    code: req.body?.code ? String(req.body.code).trim().toUpperCase().slice(0, 40) : ex.code,
+    name: req.body?.name ? String(req.body.name).trim().slice(0, 120) : ex.name,
+    rackLocation: req.body?.rackLocation !== undefined ? String(req.body.rackLocation).trim().slice(0, 80) : ex.rackLocation,
+    portCapacity: req.body?.portCapacity !== undefined
+      ? Math.min(288, Math.max(2, Math.floor(Number(req.body.portCapacity) || 24)))
+      : ex.portCapacity,
+    linkedSegmentId: req.body?.linkedSegmentId !== undefined
+      ? (req.body.linkedSegmentId ? String(req.body.linkedSegmentId).trim() : null)
+      : ex.linkedSegmentId,
+    notes: req.body?.notes !== undefined ? String(req.body.notes).trim().slice(0, 250) : ex.notes,
+    updatedAt: new Date().toISOString(),
+  };
+  otbs[idx] = updated;
+  res.json(updated);
+});
+
+app.delete('/api/otbs/:id', requireAuth, (req, res) => {
+  const idx = otbs.findIndex((o) => o.id === req.params.id);
+  if (idx !== -1) otbs.splice(idx, 1);
+  res.json({ ok: true });
+});
+
 app.delete('/api/segments/:id', requireAuth, (req, res) => {
   const idx = segments.findIndex((s) => s.id === req.params.id);
   if (idx === -1) {
@@ -1463,9 +1860,15 @@ app.delete('/api/segments/:id', requireAuth, (req, res) => {
   }
   const segId = req.params.id;
   segments.splice(idx, 1);
-  // Clean up related cores and routes references
+  // Clean up related cores, splices, OTBs and routes references
   for (let i = cores.length - 1; i >= 0; i -= 1) {
     if (cores[i].segmentId === segId) cores.splice(i, 1);
+  }
+  for (let i = splices.length - 1; i >= 0; i -= 1) {
+    if (splices[i].segmentAId === segId || splices[i].segmentBId === segId) splices.splice(i, 1);
+  }
+  for (const o of otbs) {
+    if (o.linkedSegmentId === segId) o.linkedSegmentId = null;
   }
   for (const r of routes) {
     r.segmentIds = r.segmentIds.filter((id) => id !== segId);

@@ -1,7 +1,10 @@
 import React, { useEffect, useRef } from 'react';
 import L from 'leaflet';
+import { findClosestPointOnPolyline, haversineKm } from '../lib/geo.ts';
 import type {
   CableSegment,
+  CoreSplice,
+  DcOtb,
   LatLngPoint,
   NetworkNode,
   NodeType,
@@ -14,6 +17,8 @@ export type TileLayerStyle = 'osm' | 'satellite' | 'light';
 interface FiberMapProps {
   nodes: NetworkNode[];
   segments: CableSegment[];
+  splices?: CoreSplice[];
+  otbs?: DcOtb[];
   activeChainSegmentIds: string[];
   originNodeId: string | null;
   traceResult: TraceResult | null;
@@ -27,7 +32,9 @@ interface FiberMapProps {
   onSelectSegment: (segment: CableSegment) => void;
   onTraceFromSegment?: (segment: CableSegment) => void;
   onEditSegmentPath?: (segment: CableSegment) => void;
-  onUpdateDraftPoint?: (index: number, pt: LatLngPoint) => void;
+  onOpenNodeDetail?: (node: NetworkNode) => void;
+  onSplitSegmentAtNode?: (segment: CableSegment, node: NetworkNode) => void;
+  onUpdateDraftPoint?: (index: number, pt: LatLngPoint, snappedNode?: NetworkNode) => void;
   onInsertDraftPoint?: (afterIndex: number, pt: LatLngPoint) => void;
   onDeleteDraftPoint?: (index: number) => void;
   focusTarget: { lat: number; lng: number; zoom?: number; key: number } | null;
@@ -98,6 +105,8 @@ function escapeHtml(value: string): string {
 export function FiberMap({
   nodes,
   segments,
+  splices = [],
+  otbs = [],
   activeChainSegmentIds,
   originNodeId,
   traceResult,
@@ -111,6 +120,8 @@ export function FiberMap({
   onSelectSegment,
   onTraceFromSegment,
   onEditSegmentPath,
+  onOpenNodeDetail,
+  onSplitSegmentAtNode,
   onUpdateDraftPoint,
   onInsertDraftPoint,
   onDeleteDraftPoint,
@@ -121,6 +132,7 @@ export function FiberMap({
   const mapRef = useRef<L.Map | null>(null);
   const tileLayerRef = useRef<L.TileLayer | null>(null);
   const labelLayerRef = useRef<L.TileLayer | null>(null);
+  const transportLayerRef = useRef<L.TileLayer | null>(null);
   const layersRef = useRef<L.LayerGroup | null>(null);
   const draftRef = useRef<L.LayerGroup | null>(null);
   const fittedOnceRef = useRef(false);
@@ -130,17 +142,23 @@ export function FiberMap({
   const onSelectSegmentRef = useRef(onSelectSegment);
   const onTraceFromSegmentRef = useRef(onTraceFromSegment);
   const onEditSegmentPathRef = useRef(onEditSegmentPath);
+  const onOpenNodeDetailRef = useRef(onOpenNodeDetail);
+  const onSplitSegmentAtNodeRef = useRef(onSplitSegmentAtNode);
   const onUpdateDraftPointRef = useRef(onUpdateDraftPoint);
   const onInsertDraftPointRef = useRef(onInsertDraftPoint);
   const onDeleteDraftPointRef = useRef(onDeleteDraftPoint);
+  const nodesRef = useRef(nodes);
   onMapClickRef.current = onMapClick;
   onSelectOriginRef.current = onSelectOriginNode;
   onSelectSegmentRef.current = onSelectSegment;
   onTraceFromSegmentRef.current = onTraceFromSegment;
   onEditSegmentPathRef.current = onEditSegmentPath;
+  onOpenNodeDetailRef.current = onOpenNodeDetail;
+  onSplitSegmentAtNodeRef.current = onSplitSegmentAtNode;
   onUpdateDraftPointRef.current = onUpdateDraftPoint;
   onInsertDraftPointRef.current = onInsertDraftPoint;
   onDeleteDraftPointRef.current = onDeleteDraftPoint;
+  nodesRef.current = nodes;
 
   // Initialize Leaflet map once
   useEffect(() => {
@@ -191,6 +209,10 @@ export function FiberMap({
       map.removeLayer(labelLayerRef.current);
       labelLayerRef.current = null;
     }
+    if (transportLayerRef.current) {
+      map.removeLayer(transportLayerRef.current);
+      transportLayerRef.current = null;
+    }
 
     if (tileLayerStyle === 'satellite') {
       tileLayerRef.current = L.tileLayer(
@@ -200,21 +222,36 @@ export function FiberMap({
           attribution: 'Tiles &copy; Esri &mdash; Imagery',
         }
       ).addTo(map);
-      labelLayerRef.current = L.tileLayer(
-        'https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png',
+      transportLayerRef.current = L.tileLayer(
+        'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}',
         {
           maxZoom: 19,
           pane: 'overlayPane',
-          attribution: '&copy; OpenStreetMap &copy; CARTO',
+          opacity: 0.78,
+        }
+      ).addTo(map);
+      labelLayerRef.current = L.tileLayer(
+        'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
+        {
+          maxZoom: 19,
+          pane: 'overlayPane',
+          attribution: '&copy; Esri',
         }
       ).addTo(map);
       tileLayerRef.current.bringToBack();
     } else if (tileLayerStyle === 'light') {
       tileLayerRef.current = L.tileLayer(
-        'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',
+        'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}',
         {
-          maxZoom: 19,
-          attribution: '&copy; OpenStreetMap &copy; CARTO',
+          maxZoom: 16,
+          attribution: 'Tiles &copy; Esri &mdash; Light Gray',
+        }
+      ).addTo(map);
+      labelLayerRef.current = L.tileLayer(
+        'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Reference/MapServer/tile/{z}/{y}/{x}',
+        {
+          maxZoom: 16,
+          pane: 'overlayPane',
         }
       ).addTo(map);
       tileLayerRef.current.bringToBack();
@@ -389,8 +426,21 @@ export function FiberMap({
         zIndexOffset: isOrigin ? 600 : node.type === 'DC' ? 400 : 200,
       }).addTo(group);
 
+      const connectedSegs = segments.filter(
+        (s) => s.fromNodeId === node.id || s.toNodeId === node.id
+      );
+      const nodeSpliceCount = splices.filter((sp) => sp.nodeId === node.id).length;
+      const nodeOtbCount = otbs.filter((o) => o.nodeId === node.id).length;
+
+      // Detect nearby cable segments passing through this node (e.g. newly dropped JB on route to DC)
+      const nearbyPassingSeg = segments.find((s) => {
+        if (s.fromNodeId === node.id || s.toNodeId === node.id || s.points.length < 2) return false;
+        const proj = findClosestPointOnPolyline(s.points, { lat: node.lat, lng: node.lng });
+        return proj.distanceKm <= 0.25;
+      });
+
       const popupContainer = document.createElement('div');
-      popupContainer.className = 'min-w-[210px] text-slate-900';
+      popupContainer.className = 'min-w-[230px] text-slate-900';
 
       const header = document.createElement('div');
       header.className = 'text-xs text-slate-500 font-mono mb-0.5';
@@ -401,24 +451,65 @@ export function FiberMap({
       title.textContent = node.name;
 
       const coords = document.createElement('div');
-      coords.className = 'text-xs font-mono text-slate-600 tabular-nums mb-1.5';
+      coords.className = 'text-xs font-mono text-slate-600 tabular-nums mb-1';
       coords.textContent = `${node.lat.toFixed(6)}, ${node.lng.toFixed(6)}`;
 
-      const addr = document.createElement('div');
-      addr.className = 'text-xs text-slate-600 mb-2.5';
-      addr.textContent = node.address || node.description || 'Titik simpul jaringan fiber optik';
+      const stats = document.createElement('div');
+      stats.className = 'text-xs text-slate-600 mb-2.5';
+      stats.textContent =
+        node.type === 'DC'
+          ? `${connectedSegs.length} segmen terhubung · ${nodeOtbCount} OTB di dalam DC`
+          : node.type === 'JB' || node.type === 'ODC'
+          ? `${connectedSegs.length} kabel masuk/keluar · ${nodeSpliceCount} sambungan core`
+          : `${connectedSegs.length} segmen terhubung · ${node.address || 'Simpul jaringan fiber'}`;
+
+      const actions = document.createElement('div');
+      actions.className = 'flex flex-col gap-1.5';
+
+      if (onOpenNodeDetailRef.current) {
+        const detailBtn = document.createElement('button');
+        detailBtn.type = 'button';
+        detailBtn.className =
+          'w-full px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-md transition-colors cursor-pointer';
+        if (node.type === 'DC') {
+          detailBtn.textContent = `Buka OTB di Dalam DC (${nodeOtbCount})`;
+        } else if (node.type === 'JB' || node.type === 'ODC') {
+          detailBtn.textContent = `Data Sambungan Core (${nodeSpliceCount})`;
+        } else {
+          detailBtn.textContent = 'Detail Perangkat & Core Node';
+        }
+        detailBtn.onclick = () => {
+          onOpenNodeDetailRef.current?.(node);
+          marker.closePopup();
+        };
+        actions.append(detailBtn);
+      }
+
+      if (nearbyPassingSeg && onSplitSegmentAtNodeRef.current) {
+        const splitBtn = document.createElement('button');
+        splitBtn.type = 'button';
+        splitBtn.className =
+          'w-full px-3 py-1.5 text-xs font-semibold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-md transition-colors cursor-pointer';
+        splitBtn.textContent = `Pecah & Sambungkan ${nearbyPassingSeg.code} ke Node Ini`;
+        splitBtn.onclick = () => {
+          onSplitSegmentAtNodeRef.current?.(nearbyPassingSeg, node);
+          marker.closePopup();
+        };
+        actions.append(splitBtn);
+      }
 
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className =
-        'w-full px-3 py-1.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-md transition-colors cursor-pointer';
+        'w-full px-3 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-md transition-colors cursor-pointer';
       btn.textContent = isOrigin ? 'Sedang Jadi Asal Ukur OTDR' : 'Jadikan Titik Asal Ukur OTDR';
       btn.onclick = () => {
         onSelectOriginRef.current(node.id);
         marker.closePopup();
       };
+      actions.append(btn);
 
-      popupContainer.append(header, title, coords, addr, btn);
+      popupContainer.append(header, title, coords, stats, actions);
       marker.bindPopup(popupContainer);
     }
 
@@ -462,7 +553,7 @@ export function FiberMap({
       map.fitBounds(bounds, { padding: [48, 48], maxZoom: 13 });
       fittedOnceRef.current = true;
     }
-  }, [nodes, segments, activeChainSegmentIds, originNodeId, traceResult, mapMode, editingSegmentId]);
+  }, [nodes, segments, splices, otbs, activeChainSegmentIds, originNodeId, traceResult, mapMode, editingSegmentId]);
 
   // Render live draft points when drawing segment, editing existing path vertices, or placing node
   useEffect(() => {
@@ -544,19 +635,45 @@ export function FiberMap({
               : `Titik ${idx + 1} (geser untuk pindah)`,
         }).addTo(group);
 
+        const findSnapNode = (lat: number, lng: number): NetworkNode | undefined => {
+          if (!isEnd) return undefined;
+          let best: NetworkNode | undefined;
+          let bestKm = 0.12; // magnetic snap radius: 120 meters
+          for (const n of nodesRef.current) {
+            const d = haversineKm({ lat, lng }, { lat: n.lat, lng: n.lng });
+            if (d <= bestKm) {
+              bestKm = d;
+              best = n;
+            }
+          }
+          return best;
+        };
+
         marker.on('drag', () => {
           const ll = marker.getLatLng();
-          mutableLatLngs[idx] = [ll.lat, ll.lng];
+          const snapped = findSnapNode(ll.lat, ll.lng);
+          const displayLat = snapped ? snapped.lat : ll.lat;
+          const displayLng = snapped ? snapped.lng : ll.lng;
+          mutableLatLngs[idx] = [displayLat, displayLng];
           casing.setLatLngs(mutableLatLngs);
           previewLine.setLatLngs(mutableLatLngs);
         });
 
         marker.on('dragend', () => {
           const ll = marker.getLatLng();
-          onUpdateDraftPointRef.current?.(idx, {
-            lat: Number(ll.lat.toFixed(6)),
-            lng: Number(ll.lng.toFixed(6)),
-          });
+          const snapped = findSnapNode(ll.lat, ll.lng);
+          if (snapped) {
+            onUpdateDraftPointRef.current?.(
+              idx,
+              { lat: snapped.lat, lng: snapped.lng },
+              snapped
+            );
+          } else {
+            onUpdateDraftPointRef.current?.(idx, {
+              lat: Number(ll.lat.toFixed(6)),
+              lng: Number(ll.lng.toFixed(6)),
+            });
+          }
         });
 
         marker.on('contextmenu', (e) => {

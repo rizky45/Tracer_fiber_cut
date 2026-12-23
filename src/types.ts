@@ -162,11 +162,42 @@ export interface AuthStateResponse {
   envPasswordActive: boolean;
 }
 
+export type SpliceStatus = 'spliced' | 'passthrough' | 'drop' | 'cut' | 'spare';
+
+export interface CoreSplice {
+  id: string;
+  nodeId: string;
+  segmentAId: string;
+  coreANumber: number;
+  segmentBId: string;
+  coreBNumber: number;
+  trayNumber: number;
+  status: SpliceStatus;
+  lossDb: number | null;
+  notes: string;
+  updatedAt: string;
+}
+
+export interface DcOtb {
+  id: string;
+  nodeId: string;
+  code: string;
+  name: string;
+  rackLocation: string;
+  portCapacity: number;
+  linkedSegmentId: string | null;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface BootstrapData {
   nodes: NetworkNode[];
   segments: CableSegment[];
   routes: BackboneRoute[];
   cores: FiberCore[];
+  splices: CoreSplice[];
+  otbs: DcOtb[];
   incidents: FiberCutEvent[];
   telegram: TelegramConfigPublic;
 }
