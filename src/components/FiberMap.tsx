@@ -8,7 +8,7 @@ import type {
   TraceResult,
 } from '../types.ts';
 
-export type MapMode = 'view' | 'draw_segment' | 'add_node';
+export type MapMode = 'view' | 'draw_segment' | 'add_node' | 'edit_segment';
 export type TileLayerStyle = 'osm' | 'satellite' | 'light';
 
 interface FiberMapProps {
@@ -20,11 +20,16 @@ interface FiberMapProps {
   mapMode: MapMode;
   draftPoints: LatLngPoint[];
   draftNodePoint: LatLngPoint | null;
+  editingSegmentId?: string | null;
   tileLayerStyle: TileLayerStyle;
   onMapClick: (pt: LatLngPoint) => void;
   onSelectOriginNode: (nodeId: string) => void;
   onSelectSegment: (segment: CableSegment) => void;
   onTraceFromSegment?: (segment: CableSegment) => void;
+  onEditSegmentPath?: (segment: CableSegment) => void;
+  onUpdateDraftPoint?: (index: number, pt: LatLngPoint) => void;
+  onInsertDraftPoint?: (afterIndex: number, pt: LatLngPoint) => void;
+  onDeleteDraftPoint?: (index: number) => void;
   focusTarget: { lat: number; lng: number; zoom?: number; key: number } | null;
   resizeKey?: string;
 }
@@ -99,11 +104,16 @@ export function FiberMap({
   mapMode,
   draftPoints,
   draftNodePoint,
+  editingSegmentId,
   tileLayerStyle,
   onMapClick,
   onSelectOriginNode,
   onSelectSegment,
   onTraceFromSegment,
+  onEditSegmentPath,
+  onUpdateDraftPoint,
+  onInsertDraftPoint,
+  onDeleteDraftPoint,
   focusTarget,
   resizeKey,
 }: FiberMapProps) {
@@ -119,10 +129,18 @@ export function FiberMap({
   const onSelectOriginRef = useRef(onSelectOriginNode);
   const onSelectSegmentRef = useRef(onSelectSegment);
   const onTraceFromSegmentRef = useRef(onTraceFromSegment);
+  const onEditSegmentPathRef = useRef(onEditSegmentPath);
+  const onUpdateDraftPointRef = useRef(onUpdateDraftPoint);
+  const onInsertDraftPointRef = useRef(onInsertDraftPoint);
+  const onDeleteDraftPointRef = useRef(onDeleteDraftPoint);
   onMapClickRef.current = onMapClick;
   onSelectOriginRef.current = onSelectOriginNode;
   onSelectSegmentRef.current = onSelectSegment;
   onTraceFromSegmentRef.current = onTraceFromSegment;
+  onEditSegmentPathRef.current = onEditSegmentPath;
+  onUpdateDraftPointRef.current = onUpdateDraftPoint;
+  onInsertDraftPointRef.current = onInsertDraftPoint;
+  onDeleteDraftPointRef.current = onDeleteDraftPoint;
 
   // Initialize Leaflet map once
   useEffect(() => {
@@ -226,7 +244,7 @@ export function FiberMap({
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    el.style.cursor = mapMode === 'view' ? '' : 'crosshair';
+    el.style.cursor = mapMode === 'draw_segment' || mapMode === 'add_node' ? 'crosshair' : '';
   }, [mapMode]);
 
   // Focus map when user jumps to a node or cut result
@@ -247,14 +265,28 @@ export function FiberMap({
     const hasActiveChain = activeSet.size > 0;
 
     // 1. Cable segments
+    const isEditingAnyPath = mapMode === 'edit_segment' && Boolean(editingSegmentId);
     for (const seg of segments) {
       if (seg.points.length < 2) continue;
       const latlngs: L.LatLngExpression[] = seg.points.map((p) => [p.lat, p.lng]);
+      const isBeingEdited = isEditingAnyPath && seg.id === editingSegmentId;
       const isActive = activeSet.has(seg.id);
       const isCut = seg.status === 'cut';
 
+      // Show original unedited path subtly as dashed reference while shifting vertices
+      if (isBeingEdited) {
+        L.polyline(latlngs, {
+          color: '#64748b',
+          weight: 3,
+          opacity: 0.45,
+          dashArray: '4 6',
+          interactive: false,
+        }).addTo(group);
+        continue;
+      }
+
       // Soft highlight casing behind active multi-segment chain
-      if (isActive) {
+      if (isActive && !isEditingAnyPath) {
         L.polyline(latlngs, {
           color: '#0f766e',
           weight: 10,
@@ -267,7 +299,7 @@ export function FiberMap({
       const line = L.polyline(latlngs, {
         color: isCut ? '#dc2626' : seg.status === 'warning' ? '#d97706' : seg.color || '#0284c7',
         weight: isActive ? 5 : isCut ? 4.5 : 3.5,
-        opacity: hasActiveChain && !isActive ? 0.38 : 0.92,
+        opacity: isEditingAnyPath ? 0.35 : hasActiveChain && !isActive ? 0.38 : 0.92,
         dashArray: isCut ? '8 6' : seg.status === 'maintenance' ? '5 5' : undefined,
         lineCap: 'round',
         lineJoin: 'round',
@@ -288,7 +320,7 @@ export function FiberMap({
       );
 
       const segPopup = document.createElement('div');
-      segPopup.className = 'min-w-[210px] text-slate-900';
+      segPopup.className = 'min-w-[220px] text-slate-900';
 
       const segHeader = document.createElement('div');
       segHeader.className = 'text-xs text-slate-500 font-mono mb-0.5';
@@ -299,10 +331,13 @@ export function FiberMap({
       segTitle.textContent = seg.name;
 
       const segMeta = document.createElement('div');
-      segMeta.className = 'text-xs font-mono text-slate-600 tabular-nums mb-2';
-      segMeta.textContent = `${seg.lengthKm.toFixed(3)} KM · Status: ${statusText}`;
+      segMeta.className = 'text-xs font-mono text-slate-600 tabular-nums mb-2.5';
+      segMeta.textContent = `${seg.lengthKm.toFixed(3)} KM · ${seg.points.length} titik · ${statusText}`;
 
       segPopup.append(segHeader, segTitle, segMeta);
+
+      const btnWrap = document.createElement('div');
+      btnWrap.className = 'flex flex-col gap-1.5';
 
       if (onTraceFromSegmentRef.current) {
         const traceBtn = document.createElement('button');
@@ -314,7 +349,24 @@ export function FiberMap({
           onTraceFromSegmentRef.current?.(seg);
           line.closePopup();
         };
-        segPopup.append(traceBtn);
+        btnWrap.append(traceBtn);
+      }
+
+      if (onEditSegmentPathRef.current) {
+        const editPathBtn = document.createElement('button');
+        editPathBtn.type = 'button';
+        editPathBtn.className =
+          'w-full px-3 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-md transition-colors cursor-pointer';
+        editPathBtn.textContent = 'Edit Jalur / Geser Garis';
+        editPathBtn.onclick = () => {
+          onEditSegmentPathRef.current?.(seg);
+          line.closePopup();
+        };
+        btnWrap.append(editPathBtn);
+      }
+
+      if (btnWrap.children.length > 0) {
+        segPopup.append(btnWrap);
       }
 
       line.bindPopup(segPopup);
@@ -410,15 +462,111 @@ export function FiberMap({
       map.fitBounds(bounds, { padding: [48, 48], maxZoom: 13 });
       fittedOnceRef.current = true;
     }
-  }, [nodes, segments, activeChainSegmentIds, originNodeId, traceResult, mapMode]);
+  }, [nodes, segments, activeChainSegmentIds, originNodeId, traceResult, mapMode, editingSegmentId]);
 
-  // Render live draft points when drawing segment or placing node manually
+  // Render live draft points when drawing segment, editing existing path vertices, or placing node
   useEffect(() => {
     const group = draftRef.current;
     if (!group) return;
     group.clearLayers();
 
-    if (draftPoints.length > 0) {
+    if (mapMode === 'edit_segment' && draftPoints.length > 0) {
+      const mutableLatLngs: L.LatLngExpression[] = draftPoints.map((p) => [p.lat, p.lng]);
+
+      const casing = L.polyline(mutableLatLngs, {
+        color: '#ffffff',
+        weight: 8,
+        opacity: 0.7,
+        interactive: false,
+      }).addTo(group);
+
+      const previewLine = L.polyline(mutableLatLngs, {
+        color: '#0f766e',
+        weight: 4.5,
+        opacity: 0.95,
+        interactive: false,
+      }).addTo(group);
+
+      // Midpoint '+' handles to insert new bend points easily (cap at 80 pts for snappy performance on RPi/laptops)
+      if (draftPoints.length <= 80) {
+        for (let i = 0; i < draftPoints.length - 1; i += 1) {
+          const a = draftPoints[i];
+          const b = draftPoints[i + 1];
+          const midLat = Number(((a.lat + b.lat) / 2).toFixed(6));
+          const midLng = Number(((a.lng + b.lng) / 2).toFixed(6));
+          const midIcon = L.divIcon({
+            className: 'tfc-midpoint-marker',
+            html: `<div style="width:16px;height:16px;border-radius:9999px;background:rgba(255,255,255,0.92);border:1.5px solid #0f766e;color:#0f766e;font-size:12px;font-weight:700;display:flex;align-items:center;justify-content:center;line-height:1;box-shadow:0 1px 4px rgba(15,23,42,0.25);cursor:grab;">+</div>`,
+            iconSize: [16, 16],
+            iconAnchor: [8, 8],
+          });
+          const midMarker = L.marker([midLat, midLng], {
+            icon: midIcon,
+            draggable: true,
+            zIndexOffset: 750,
+            title: 'Klik atau geser untuk tambah titik belokan',
+          }).addTo(group);
+
+          midMarker.on('click', (e) => {
+            L.DomEvent.stopPropagation(e);
+            onInsertDraftPointRef.current?.(i, { lat: midLat, lng: midLng });
+          });
+
+          midMarker.on('dragend', () => {
+            const ll = midMarker.getLatLng();
+            onInsertDraftPointRef.current?.(i, {
+              lat: Number(ll.lat.toFixed(6)),
+              lng: Number(ll.lng.toFixed(6)),
+            });
+          });
+        }
+      }
+
+      // Draggable vertex handles
+      draftPoints.forEach((p, idx) => {
+        const isEnd = idx === 0 || idx === draftPoints.length - 1;
+        const size = isEnd ? 18 : 14;
+        const bg = isEnd ? '#0f172a' : '#0f766e';
+        const vIcon = L.divIcon({
+          className: 'tfc-vertex-marker',
+          html: `<div style="width:${size}px;height:${size}px;border-radius:9999px;background:${bg};border:2.5px solid #ffffff;box-shadow:0 2px 6px rgba(15,23,42,0.4);cursor:move;"></div>`,
+          iconSize: [size, size],
+          iconAnchor: [size / 2, size / 2],
+        });
+
+        const marker = L.marker([p.lat, p.lng], {
+          icon: vIcon,
+          draggable: true,
+          zIndexOffset: isEnd ? 920 : 900,
+          title:
+            draftPoints.length > 2
+              ? `Titik ${idx + 1} (geser untuk pindah, klik kanan untuk hapus)`
+              : `Titik ${idx + 1} (geser untuk pindah)`,
+        }).addTo(group);
+
+        marker.on('drag', () => {
+          const ll = marker.getLatLng();
+          mutableLatLngs[idx] = [ll.lat, ll.lng];
+          casing.setLatLngs(mutableLatLngs);
+          previewLine.setLatLngs(mutableLatLngs);
+        });
+
+        marker.on('dragend', () => {
+          const ll = marker.getLatLng();
+          onUpdateDraftPointRef.current?.(idx, {
+            lat: Number(ll.lat.toFixed(6)),
+            lng: Number(ll.lng.toFixed(6)),
+          });
+        });
+
+        marker.on('contextmenu', (e) => {
+          L.DomEvent.stopPropagation(e);
+          if (draftPoints.length > 2) {
+            onDeleteDraftPointRef.current?.(idx);
+          }
+        });
+      });
+    } else if (draftPoints.length > 0) {
       const latlngs: L.LatLngExpression[] = draftPoints.map((p) => [p.lat, p.lng]);
       L.polyline(latlngs, {
         color: '#0f766e',
@@ -446,7 +594,7 @@ export function FiberMap({
         weight: 2,
       }).addTo(group);
     }
-  }, [draftPoints, draftNodePoint]);
+  }, [mapMode, draftPoints, draftNodePoint]);
 
   return (
     <div

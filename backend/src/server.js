@@ -777,12 +777,22 @@ app.put('/api/segments/:id', requireAuth, wrap(async (req, res) => {
   try {
     await conn.beginTransaction();
     let geoLengthKm = Number(existing.geo_length_km);
+    let pointsCount = undefined;
     if (Array.isArray(req.body && req.body.points) && req.body.points.length >= 2) {
       const cleanPoints = req.body.points
         .map((p) => ({ lat: Number(p && p.lat), lng: Number(p && p.lng) }))
-        .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng));
+        .filter(
+          (p) =>
+            Number.isFinite(p.lat) &&
+            Number.isFinite(p.lng) &&
+            p.lat >= -90 &&
+            p.lat <= 90 &&
+            p.lng >= -180 &&
+            p.lng <= 180
+        );
       if (cleanPoints.length >= 2) {
         geoLengthKm = calculatePolylineLengthKm(cleanPoints);
+        pointsCount = cleanPoints.length;
         await conn.execute('DELETE FROM segment_coordinates WHERE segment_id = ?', [id]);
         await insertSegmentCoordinates(conn, id, cleanPoints);
       }
@@ -837,6 +847,7 @@ app.put('/api/segments/:id', requireAuth, wrap(async (req, res) => {
       cableCapacity,
       status,
       lengthKm: Number((geoLengthKm + slackKm).toFixed(4)),
+      ...(pointsCount !== undefined ? { pointsCount } : {}),
     });
   } catch (err) {
     await conn.rollback();

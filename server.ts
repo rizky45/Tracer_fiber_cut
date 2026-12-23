@@ -1328,7 +1328,15 @@ app.put('/api/segments/:id', requireAuth, (req, res) => {
   const nextPoints = rawPoints
     ? rawPoints
         .map((p: { lat?: unknown; lng?: unknown }) => ({ lat: Number(p?.lat), lng: Number(p?.lng) }))
-        .filter((p: { lat: number; lng: number }) => Number.isFinite(p.lat) && Number.isFinite(p.lng))
+        .filter(
+          (p: { lat: number; lng: number }) =>
+            Number.isFinite(p.lat) &&
+            Number.isFinite(p.lng) &&
+            p.lat >= -90 &&
+            p.lat <= 90 &&
+            p.lng >= -180 &&
+            p.lng <= 180
+        )
     : existing.points;
 
   const nextCableType = (['Backbone', 'Feeder', 'Branch'].includes(req.body?.cableType)

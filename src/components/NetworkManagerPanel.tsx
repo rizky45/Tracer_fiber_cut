@@ -61,6 +61,7 @@ interface NetworkManagerPanelProps {
   onDeleteNode: (id: string) => Promise<void>;
   onUpdateSegment: (id: string, payload: SegmentUpdatePayload) => Promise<void>;
   onDeleteSegment: (id: string) => Promise<void>;
+  onEditSegmentPath?: (segment: CableSegment) => void;
   onCreateRoute: (payload: RoutePayload) => Promise<void>;
   onUpdateRoute: (id: string, payload: RoutePayload) => Promise<void>;
   onDeleteRoute: (id: string) => Promise<void>;
@@ -81,6 +82,7 @@ export function NetworkManagerPanel({
   onDeleteNode,
   onUpdateSegment,
   onDeleteSegment,
+  onEditSegmentPath,
   onCreateRoute,
   onUpdateRoute,
   onDeleteRoute,
@@ -956,6 +958,15 @@ export function NetworkManagerPanel({
                           >
                             <Pencil className="w-3 h-3" /> Edit
                           </button>
+                          {onEditSegmentPath && (
+                            <button
+                              type="button"
+                              onClick={() => onEditSegmentPath(s)}
+                              className="text-xs font-medium text-sky-700 hover:underline cursor-pointer"
+                            >
+                              Geser Jalur
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => {
