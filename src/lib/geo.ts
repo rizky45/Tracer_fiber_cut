@@ -1,0 +1,474 @@
+import type {
+  CableSegment,
+  LatLngPoint,
+  NetworkNode,
+  TraceDirection,
+  TraceResult,
+} from '../types.ts';
+
+/**
+ * TIA/EIA-598-D Standard 12-Color Fiber Optic Coding
+ */
+export const FIBER_COLORS: ReadonlyArray<{ name: string; idName: string; hex: string }> = [
+  { name: 'Blue', idName: 'Biru', hex: '#2563eb' },
+  { name: 'Orange', idName: 'Oranye', hex: '#ea580c' },
+  { name: 'Green', idName: 'Hijau', hex: '#16a34a' },
+  { name: 'Brown', idName: 'Cokelat', hex: '#854d0e' },
+  { name: 'Slate', idName: 'Abu-abu', hex: '#64748b' },
+  { name: 'White', idName: 'Putih', hex: '#e2e8f0' },
+  { name: 'Red', idName: 'Merah', hex: '#dc2626' },
+  { name: 'Black', idName: 'Hitam', hex: '#1e293b' },
+  { name: 'Yellow', idName: 'Kuning', hex: '#eab308' },
+  { name: 'Violet', idName: 'Ungu', hex: '#9333ea' },
+  { name: 'Rose', idName: 'Pink', hex: '#ec4899' },
+  { name: 'Aqua', idName: 'Toska', hex: '#06b6d4' },
+];
+
+export function getFiberColorInfo(indexOneBased: number): {
+  tubeNumber: number;
+  tubeColor: string;
+  coreColor: string;
+  tubeHex: string;
+  coreHex: string;
+} {
+  const zero = Math.max(0, indexOneBased - 1);
+  const tubeIdx = Math.floor(zero / 12) % 12;
+  const coreIdx = zero % 12;
+  return {
+    tubeNumber: Math.floor(zero / 12) + 1,
+    tubeColor: FIBER_COLORS[tubeIdx].idName,
+    coreColor: FIBER_COLORS[coreIdx].idName,
+    tubeHex: FIBER_COLORS[tubeIdx].hex,
+    coreHex: FIBER_COLORS[coreIdx].hex,
+  };
+}
+
+const EARTH_RADIUS_KM = 6371.0088;
+
+export function haversineKm(a: LatLngPoint, b: LatLngPoint): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLng = toRad(b.lng - a.lng);
+  const lat1 = toRad(a.lat);
+  const lat2 = toRad(b.lat);
+
+  const sinDLat = Math.sin(dLat / 2);
+  const sinDLng = Math.sin(dLng / 2);
+  const h = sinDLat * sinDLat + Math.cos(lat1) * Math.cos(lat2) * sinDLng * sinDLng;
+  const c = 2 * Math.atan2(Math.sqrt(h), Math.sqrt(Math.max(0, 1 - h)));
+  return EARTH_RADIUS_KM * c;
+}
+
+export function calculatePolylineLengthKm(points: LatLngPoint[]): number {
+  if (points.length < 2) return 0;
+  let total = 0;
+  for (let i = 0; i < points.length - 1; i += 1) {
+    total += haversineKm(points[i], points[i + 1]);
+  }
+  return Number(total.toFixed(4));
+}
+
+export function interpolateLatLng(a: LatLngPoint, b: LatLngPoint, ratio: number): LatLngPoint {
+  const clamped = Math.min(1, Math.max(0, ratio));
+  return {
+    lat: Number((a.lat + (b.lat - a.lat) * clamped).toFixed(6)),
+    lng: Number((a.lng + (b.lng - a.lng) * clamped).toFixed(6)),
+  };
+}
+
+export function findOrderedPointAlongPolyline(
+  points: LatLngPoint[],
+  targetDistanceKm: number,
+  slackKm = 0
+): LatLngPoint {
+  if (points.length === 0) return { lat: 0, lng: 0 };
+  if (points.length === 1) return points[0];
+
+  const geoTotal = calculatePolylineLengthKm(points);
+  if (geoTotal <= 0) return points[0];
+
+  const effectiveTotal = geoTotal + Math.max(0, slackKm);
+  const clampedDist = Math.min(effectiveTotal, Math.max(0, targetDistanceKm));
+  const scaledTargetKm = effectiveTotal > 0 ? (clampedDist / effectiveTotal) * geoTotal : 0;
+
+  let walked = 0;
+  for (let i = 0; i < points.length - 1; i += 1) {
+    const segLen = haversineKm(points[i], points[i + 1]);
+    if (walked + segLen >= scaledTargetKm || i === points.length - 2) {
+      const ratio = segLen > 0 ? (scaledTargetKm - walked) / segLen : 0;
+      return interpolateLatLng(points[i], points[i + 1], ratio);
+    }
+    walked += segLen;
+  }
+
+  return points[points.length - 1];
+}
+
+export function buildGoogleMapsUrl(lat: number, lng: number): string {
+  return `https://www.google.com/maps?q=${lat.toFixed(6)},${lng.toFixed(6)}`;
+}
+
+/**
+ * Reconstructs the continuous ordered node sequence of a list of segment IDs
+ * regardless of individual segment drawing directions.
+ */
+export function buildOrderedRouteNodes(
+  segmentIds: string[],
+  segments: CableSegment[]
+): { nodeSequence: string[]; orderedSegments: CableSegment[] } {
+  const segMap = new Map(segments.map((s) => [s.id, s]));
+  const uniqueSegs: CableSegment[] = [];
+  const seen = new Set<string>();
+  for (const id of segmentIds) {
+    if (!seen.has(id) && segMap.has(id)) {
+      seen.add(id);
+      uniqueSegs.push(segMap.get(id)!);
+    }
+  }
+
+  if (uniqueSegs.length === 0) {
+    return { nodeSequence: [], orderedSegments: [] };
+  }
+
+  if (uniqueSegs.length === 1) {
+    return {
+      nodeSequence: [uniqueSegs[0].fromNodeId, uniqueSegs[0].toNodeId],
+      orderedSegments: uniqueSegs,
+    };
+  }
+
+  // Determine starting orientation from the shared node between segment 0 and segment 1
+  const s0 = uniqueSegs[0];
+  const s1 = uniqueSegs[1];
+  let startNode = s0.fromNodeId;
+  let nextNode = s0.toNodeId;
+  if (s0.fromNodeId === s1.fromNodeId || s0.fromNodeId === s1.toNodeId) {
+    startNode = s0.toNodeId;
+    nextNode = s0.fromNodeId;
+  }
+
+  const nodeSequence: string[] = [startNode, nextNode];
+  let curr = nextNode;
+
+  for (let i = 1; i < uniqueSegs.length; i += 1) {
+    const seg = uniqueSegs[i];
+    if (seg.fromNodeId === curr) {
+      curr = seg.toNodeId;
+      nodeSequence.push(curr);
+    } else if (seg.toNodeId === curr) {
+      curr = seg.fromNodeId;
+      nodeSequence.push(curr);
+    } else {
+      throw new Error(
+        `Segmen ${seg.code} tidak terhubung berantai dari node aktif. Pastikan urutan percabangan (ODC/JB/OLT) benar.`
+      );
+    }
+  }
+
+  return { nodeSequence, orderedSegments: uniqueSegs };
+}
+
+export interface ResolvedChainPlan {
+  isOriginOnRoute: boolean;
+  isMiddleNode: boolean;
+  originIndex: number;
+  hasForwardBranch: boolean;
+  hasBackwardBranch: boolean;
+  forwardTargetNodeId: string | null;
+  backwardTargetNodeId: string | null;
+  effectiveDirection: TraceDirection;
+  activeSegmentIds: string[];
+  totalChainKm: number;
+  rows: Array<{ segment: CableSegment; startKm: number; endKm: number; reversed: boolean }>;
+  error: string | null;
+}
+
+/**
+ * Resolves the exact sub-chain of segments measured by an OTDR placed at `originNodeId`.
+ * - At route start: measures forward along the entire route.
+ * - At route end: automatically reverses and measures backward along the entire route.
+ * - At a middle node (e.g., OLT Shelter Tebet on DC -> OLT Tebet -> JB Cawang -> Century):
+ *   allows shooting either 'forward' (downstream) or 'backward' (upstream) without error!
+ */
+export function resolveChainPlanFromOrigin(params: {
+  originNodeId: string;
+  segmentIds: string[];
+  segments: CableSegment[];
+  direction?: TraceDirection;
+}): ResolvedChainPlan {
+  const { originNodeId, segmentIds, segments, direction = 'forward' } = params;
+
+  try {
+    const { nodeSequence, orderedSegments } = buildOrderedRouteNodes(segmentIds, segments);
+    if (orderedSegments.length === 0) {
+      return {
+        isOriginOnRoute: false,
+        isMiddleNode: false,
+        originIndex: -1,
+        hasForwardBranch: false,
+        hasBackwardBranch: false,
+        forwardTargetNodeId: null,
+        backwardTargetNodeId: null,
+        effectiveDirection: 'forward',
+        activeSegmentIds: [],
+        totalChainKm: 0,
+        rows: [],
+        error: 'Belum ada segmen pada jalur aktif.',
+      };
+    }
+
+    const originIndex = nodeSequence.indexOf(originNodeId);
+    if (originIndex === -1) {
+      return {
+        isOriginOnRoute: false,
+        isMiddleNode: false,
+        originIndex: -1,
+        hasForwardBranch: false,
+        hasBackwardBranch: false,
+        forwardTargetNodeId: null,
+        backwardTargetNodeId: null,
+        effectiveDirection: direction,
+        activeSegmentIds: orderedSegments.map((s) => s.id),
+        totalChainKm: Number(orderedSegments.reduce((acc, s) => acc + s.lengthKm, 0).toFixed(4)),
+        rows: [],
+        error:
+          'Titik asal ukur OTDR yang dipilih tidak berada pada jalur ini. Pilih node yang dilewati rute atau gunakan tab Rangkai Cabang Manual.',
+      };
+    }
+
+    const hasForwardBranch = originIndex < orderedSegments.length;
+    const hasBackwardBranch = originIndex > 0;
+    const isMiddleNode = hasForwardBranch && hasBackwardBranch;
+
+    let effectiveDirection: TraceDirection = direction;
+    if (!hasForwardBranch && hasBackwardBranch) effectiveDirection = 'backward';
+    else if (hasForwardBranch && !hasBackwardBranch) effectiveDirection = 'forward';
+
+    const sliceSegs =
+      effectiveDirection === 'forward'
+        ? orderedSegments.slice(originIndex)
+        : orderedSegments.slice(0, originIndex).reverse();
+
+    let currNode = originNodeId;
+    let cumulativeKm = 0;
+    const rows: ResolvedChainPlan['rows'] = [];
+
+    for (const seg of sliceSegs) {
+      const reversed = seg.toNodeId === currNode;
+      currNode = reversed ? seg.fromNodeId : seg.toNodeId;
+      const startKm = cumulativeKm;
+      const endKm = startKm + Number(seg.lengthKm);
+      rows.push({ segment: seg, startKm, endKm, reversed });
+      cumulativeKm = endKm;
+    }
+
+    return {
+      isOriginOnRoute: true,
+      isMiddleNode,
+      originIndex,
+      hasForwardBranch,
+      hasBackwardBranch,
+      forwardTargetNodeId: hasForwardBranch ? nodeSequence[nodeSequence.length - 1] : null,
+      backwardTargetNodeId: hasBackwardBranch ? nodeSequence[0] : null,
+      effectiveDirection,
+      activeSegmentIds: sliceSegs.map((s) => s.id),
+      totalChainKm: Number(cumulativeKm.toFixed(4)),
+      rows,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      isOriginOnRoute: false,
+      isMiddleNode: false,
+      originIndex: -1,
+      hasForwardBranch: false,
+      hasBackwardBranch: false,
+      forwardTargetNodeId: null,
+      backwardTargetNodeId: null,
+      effectiveDirection: direction,
+      activeSegmentIds: [],
+      totalChainKm: 0,
+      rows: [],
+      error: err instanceof Error ? err.message : 'Gagal menganalisis rantai segmen.',
+    };
+  }
+}
+
+/**
+ * Strictly computes chained multi-segment length and OTDR cut coordinate
+ * starting from `originNodeId` (supports start node, end node reverse, AND middle node forward/backward).
+ * Segments NOT on the active measured direction are never counted.
+ */
+export function traceOtdrCutAlongChain(params: {
+  originNodeId: string;
+  segmentIds: string[];
+  otdrDistanceKm: number;
+  nodes: NetworkNode[];
+  segments: CableSegment[];
+  routeId?: string | null;
+  routeName?: string;
+  direction?: TraceDirection;
+}): TraceResult {
+  const {
+    originNodeId,
+    segmentIds,
+    otdrDistanceKm,
+    nodes,
+    segments,
+    routeId = null,
+    routeName = 'Jalur Kustom',
+    direction = 'forward',
+  } = params;
+
+  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+  const originNode = nodeMap.get(originNodeId);
+  if (!originNode) {
+    throw new Error('Node titik asal OTDR tidak ditemukan.');
+  }
+
+  const plan = resolveChainPlanFromOrigin({
+    originNodeId,
+    segmentIds,
+    segments,
+    direction,
+  });
+
+  if (plan.error || plan.rows.length === 0) {
+    throw new Error(plan.error || 'Tidak ada segmen valid pada jalur aktif.');
+  }
+
+  const orderedChains = plan.rows.map((row) => {
+    const directedPoints = row.reversed ? [...row.segment.points].reverse() : [...row.segment.points];
+    const fromNode = nodeMap.get(row.reversed ? row.segment.toNodeId : row.segment.fromNodeId);
+    const toNode = nodeMap.get(row.reversed ? row.segment.fromNodeId : row.segment.toNodeId);
+    return {
+      segment: row.segment,
+      points: directedPoints,
+      reversed: row.reversed,
+      fromNodeName: fromNode?.name ?? (row.reversed ? row.segment.toNodeId : row.segment.fromNodeId),
+      toNodeName: toNode?.name ?? (row.reversed ? row.segment.fromNodeId : row.segment.toNodeId),
+      startKm: row.startKm,
+      endKm: row.endKm,
+    };
+  });
+
+  const totalChainKm = plan.totalChainKm;
+  const clampedOtdr = Math.max(0, otdrDistanceKm);
+  const outOfRange = clampedOtdr > totalChainKm;
+
+  let chosen = orderedChains[orderedChains.length - 1];
+  for (const item of orderedChains) {
+    if (clampedOtdr <= item.endKm) {
+      chosen = item;
+      break;
+    }
+  }
+
+  const offsetInsideSegmentKm = Number(
+    Math.min(chosen.segment.lengthKm, Math.max(0, clampedOtdr - chosen.startKm)).toFixed(4)
+  );
+
+  const cutPoint = findOrderedPointAlongPolyline(
+    chosen.points,
+    offsetInsideSegmentKm,
+    chosen.segment.slackKm
+  );
+
+  let nearestNode: TraceResult['nearestNode'] = null;
+  for (const node of nodes) {
+    const dist = haversineKm(cutPoint, { lat: node.lat, lng: node.lng });
+    if (!nearestNode || dist < nearestNode.distanceKm) {
+      nearestNode = {
+        id: node.id,
+        code: node.code,
+        name: node.name,
+        distanceKm: Number(dist.toFixed(3)),
+      };
+    }
+  }
+
+  return {
+    originNodeId: originNode.id,
+    originNodeName: originNode.name,
+    routeId,
+    routeName,
+    direction: plan.effectiveDirection,
+    otdrDistanceKm: Number(clampedOtdr.toFixed(4)),
+    totalChainKm,
+    outOfRange,
+    segmentsBreakdown: orderedChains.map((c) => ({
+      segmentId: c.segment.id,
+      code: c.segment.code,
+      name: c.segment.name,
+      fromNodeName: c.fromNodeName,
+      toNodeName: c.toNodeName,
+      lengthKm: Number(c.segment.lengthKm.toFixed(3)),
+      cumulativeStartKm: Number(c.startKm.toFixed(3)),
+      cumulativeEndKm: Number(c.endKm.toFixed(3)),
+      isCutHere: c.segment.id === chosen.segment.id,
+      reversed: c.reversed,
+    })),
+    cutSegmentId: chosen.segment.id,
+    cutSegmentCode: chosen.segment.code,
+    cutSegmentName: chosen.segment.name,
+    offsetInsideSegmentKm,
+    lat: cutPoint.lat,
+    lng: cutPoint.lng,
+    googleMapsUrl: buildGoogleMapsUrl(cutPoint.lat, cutPoint.lng),
+    nearestNode,
+  };
+}
+
+/**
+ * Generates a downloadable KML file containing all nodes and cable segments.
+ */
+export function exportNetworkToKml(nodes: NetworkNode[], segments: CableSegment[]): string {
+  const escapeXml = (str: string) =>
+    String(str ?? '')
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;')
+      .replaceAll("'", '&apos;');
+
+  const nodePlacemarks = nodes
+    .map(
+      (n) => `    <Placemark>
+      <name>${escapeXml(n.code)} - ${escapeXml(n.name)}</name>
+      <description>${escapeXml(`Tipe: ${n.type} | ${n.address}`)}</description>
+      <Point>
+        <coordinates>${n.lng},${n.lat},0</coordinates>
+      </Point>
+    </Placemark>`
+    )
+    .join('\n');
+
+  const segPlacemarks = segments
+    .map((s) => {
+      const coords = s.points.map((p) => `${p.lng},${p.lat},0`).join(' ');
+      return `    <Placemark>
+      <name>${escapeXml(s.code)} - ${escapeXml(s.name)}</name>
+      <description>${escapeXml(`Tipe: ${s.cableType} | Kapasitas: ${s.cableCapacity}C | Panjang: ${s.lengthKm.toFixed(3)} KM`)}</description>
+      <LineString>
+        <tessellate>1</tessellate>
+        <coordinates>${coords}</coordinates>
+      </LineString>
+    </Placemark>`;
+    })
+    .join('\n');
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Document>
+    <name>tracer_fiber_cut_export</name>
+    <Folder>
+      <name>Titik Node (DC / OLT / ODC / JB)</name>
+${nodePlacemarks}
+    </Folder>
+    <Folder>
+      <name>Segmen Kabel Fiber Optik</name>
+${segPlacemarks}
+    </Folder>
+  </Document>
+</kml>`;
+}

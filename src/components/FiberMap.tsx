@@ -1,0 +1,458 @@
+import React, { useEffect, useRef } from 'react';
+import L from 'leaflet';
+import type {
+  CableSegment,
+  LatLngPoint,
+  NetworkNode,
+  NodeType,
+  TraceResult,
+} from '../types.ts';
+
+export type MapMode = 'view' | 'draw_segment' | 'add_node';
+export type TileLayerStyle = 'osm' | 'satellite' | 'light';
+
+interface FiberMapProps {
+  nodes: NetworkNode[];
+  segments: CableSegment[];
+  activeChainSegmentIds: string[];
+  originNodeId: string | null;
+  traceResult: TraceResult | null;
+  mapMode: MapMode;
+  draftPoints: LatLngPoint[];
+  draftNodePoint: LatLngPoint | null;
+  tileLayerStyle: TileLayerStyle;
+  onMapClick: (pt: LatLngPoint) => void;
+  onSelectOriginNode: (nodeId: string) => void;
+  onSelectSegment: (segment: CableSegment) => void;
+  onTraceFromSegment?: (segment: CableSegment) => void;
+  focusTarget: { lat: number; lng: number; zoom?: number; key: number } | null;
+  resizeKey?: string;
+}
+
+const NODE_COLORS: Record<NodeType, { bg: string; border: string; label: string }> = {
+  DC: { bg: '#0f172a', border: '#0f766e', label: 'DC' },
+  OLT: { bg: '#0f766e', border: '#ffffff', label: 'OLT' },
+  ODC: { bg: '#0284c7', border: '#ffffff', label: 'ODC' },
+  JB: { bg: '#d97706', border: '#ffffff', label: 'JB' },
+  SHELTER: { bg: '#475569', border: '#ffffff', label: 'SHL' },
+  CABANG: { bg: '#2563eb', border: '#ffffff', label: 'CAB' },
+};
+
+function createNodeIcon(node: NetworkNode, isOrigin: boolean) {
+  const style = NODE_COLORS[node.type] ?? NODE_COLORS.JB;
+  const ring = isOrigin
+    ? 'box-shadow: 0 0 0 4px rgba(15, 118, 110, 0.35), 0 3px 8px rgba(15, 23, 42, 0.35);'
+    : 'box-shadow: 0 2px 6px rgba(15, 23, 42, 0.3);';
+  const size = node.type === 'DC' ? 32 : 28;
+  const html = `
+    <div style="
+      width:${size}px;height:${size}px;border-radius:${node.type === 'JB' ? '9999px' : '7px'};
+      background:${style.bg};border:2px solid ${style.border};${ring}
+      color:#fff;font-family:'JetBrains Mono',monospace;font-size:9px;font-weight:600;
+      display:flex;align-items:center;justify-content:center;letter-spacing:-0.02em;
+    ">${style.label}</div>
+  `;
+  return L.divIcon({
+    className: 'tfc-node-marker',
+    html,
+    iconSize: [size, size],
+    iconAnchor: [size / 2, size / 2],
+    popupAnchor: [0, -size / 2],
+  });
+}
+
+function createCutIcon() {
+  const html = `
+    <div style="position:relative;width:30px;height:30px;display:flex;align-items:center;justify-content:center;">
+      <div style="
+        width:28px;height:28px;border-radius:9999px;background:#dc2626;
+        border:3px solid #ffffff;box-shadow:0 4px 14px rgba(220,38,38,0.55);
+        display:flex;align-items:center;justify-content:center;color:#ffffff;
+        font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:700;
+      ">✕</div>
+    </div>
+  `;
+  return L.divIcon({
+    className: 'tfc-cut-marker',
+    html,
+    iconSize: [30, 30],
+    iconAnchor: [15, 15],
+    popupAnchor: [0, -14],
+  });
+}
+
+function escapeHtml(value: string): string {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+export function FiberMap({
+  nodes,
+  segments,
+  activeChainSegmentIds,
+  originNodeId,
+  traceResult,
+  mapMode,
+  draftPoints,
+  draftNodePoint,
+  tileLayerStyle,
+  onMapClick,
+  onSelectOriginNode,
+  onSelectSegment,
+  onTraceFromSegment,
+  focusTarget,
+  resizeKey,
+}: FiberMapProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const tileLayerRef = useRef<L.TileLayer | null>(null);
+  const labelLayerRef = useRef<L.TileLayer | null>(null);
+  const layersRef = useRef<L.LayerGroup | null>(null);
+  const draftRef = useRef<L.LayerGroup | null>(null);
+  const fittedOnceRef = useRef(false);
+
+  const onMapClickRef = useRef(onMapClick);
+  const onSelectOriginRef = useRef(onSelectOriginNode);
+  const onSelectSegmentRef = useRef(onSelectSegment);
+  const onTraceFromSegmentRef = useRef(onTraceFromSegment);
+  onMapClickRef.current = onMapClick;
+  onSelectOriginRef.current = onSelectOriginNode;
+  onSelectSegmentRef.current = onSelectSegment;
+  onTraceFromSegmentRef.current = onTraceFromSegment;
+
+  // Initialize Leaflet map once
+  useEffect(() => {
+    if (!containerRef.current || mapRef.current) return;
+
+    const map = L.map(containerRef.current, {
+      center: [-6.245, 106.835],
+      zoom: 12,
+      zoomControl: false,
+    });
+
+    L.control.zoom({ position: 'bottomright' }).addTo(map);
+    L.control.scale({ imperial: false, metric: true, position: 'bottomleft' }).addTo(map);
+
+    const tiles = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '&copy; OpenStreetMap contributors',
+    }).addTo(map);
+
+    tileLayerRef.current = tiles;
+    layersRef.current = L.layerGroup().addTo(map);
+    draftRef.current = L.layerGroup().addTo(map);
+
+    map.on('click', (e: L.LeafletMouseEvent) => {
+      onMapClickRef.current({
+        lat: Number(e.latlng.lat.toFixed(6)),
+        lng: Number(e.latlng.lng.toFixed(6)),
+      });
+    });
+
+    mapRef.current = map;
+
+    return () => {
+      map.remove();
+      mapRef.current = null;
+    };
+  }, []);
+
+  // Switch tile style (OSM, Satelit Hybrid, atau Bersih)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (tileLayerRef.current) {
+      map.removeLayer(tileLayerRef.current);
+      tileLayerRef.current = null;
+    }
+    if (labelLayerRef.current) {
+      map.removeLayer(labelLayerRef.current);
+      labelLayerRef.current = null;
+    }
+
+    if (tileLayerStyle === 'satellite') {
+      tileLayerRef.current = L.tileLayer(
+        'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        {
+          maxZoom: 19,
+          attribution: 'Tiles &copy; Esri &mdash; Imagery',
+        }
+      ).addTo(map);
+      labelLayerRef.current = L.tileLayer(
+        'https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png',
+        {
+          maxZoom: 19,
+          pane: 'overlayPane',
+          attribution: '&copy; OpenStreetMap &copy; CARTO',
+        }
+      ).addTo(map);
+      tileLayerRef.current.bringToBack();
+    } else if (tileLayerStyle === 'light') {
+      tileLayerRef.current = L.tileLayer(
+        'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',
+        {
+          maxZoom: 19,
+          attribution: '&copy; OpenStreetMap &copy; CARTO',
+        }
+      ).addTo(map);
+      tileLayerRef.current.bringToBack();
+    } else {
+      tileLayerRef.current = L.tileLayer(
+        'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+        {
+          maxZoom: 19,
+          attribution: '&copy; OpenStreetMap contributors',
+        }
+      ).addTo(map);
+      tileLayerRef.current.bringToBack();
+    }
+  }, [tileLayerStyle]);
+
+  // Refresh Leaflet viewport size when toggling between full-width map & tracer split view
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const timer = window.setTimeout(() => {
+      map.invalidateSize();
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [resizeKey]);
+
+  // Cursor style based on editing mode
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    el.style.cursor = mapMode === 'view' ? '' : 'crosshair';
+  }, [mapMode]);
+
+  // Focus map when user jumps to a node or cut result
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !focusTarget) return;
+    map.setView([focusTarget.lat, focusTarget.lng], focusTarget.zoom ?? 15, { animate: true });
+  }, [focusTarget]);
+
+  // Render segments, nodes, and cut pin safely without raw HTML injection
+  useEffect(() => {
+    const map = mapRef.current;
+    const group = layersRef.current;
+    if (!map || !group) return;
+
+    group.clearLayers();
+    const activeSet = new Set(activeChainSegmentIds);
+    const hasActiveChain = activeSet.size > 0;
+
+    // 1. Cable segments
+    for (const seg of segments) {
+      if (seg.points.length < 2) continue;
+      const latlngs: L.LatLngExpression[] = seg.points.map((p) => [p.lat, p.lng]);
+      const isActive = activeSet.has(seg.id);
+      const isCut = seg.status === 'cut';
+
+      // Soft highlight casing behind active multi-segment chain
+      if (isActive) {
+        L.polyline(latlngs, {
+          color: '#0f766e',
+          weight: 10,
+          opacity: 0.25,
+          lineCap: 'round',
+          lineJoin: 'round',
+        }).addTo(group);
+      }
+
+      const line = L.polyline(latlngs, {
+        color: isCut ? '#dc2626' : seg.status === 'warning' ? '#d97706' : seg.color || '#0284c7',
+        weight: isActive ? 5 : isCut ? 4.5 : 3.5,
+        opacity: hasActiveChain && !isActive ? 0.38 : 0.92,
+        dashArray: isCut ? '8 6' : seg.status === 'maintenance' ? '5 5' : undefined,
+        lineCap: 'round',
+        lineJoin: 'round',
+      }).addTo(group);
+
+      const statusText =
+        seg.status === 'cut'
+          ? 'PUTUS (CUT)'
+          : seg.status === 'warning'
+          ? 'Redaman Tinggi'
+          : seg.status === 'maintenance'
+          ? 'Maintenance'
+          : 'Normal / Aktif';
+
+      line.bindTooltip(
+        `<div style="font-size:12px;"><strong>${escapeHtml(seg.code)}</strong> · ${seg.lengthKm.toFixed(3)} KM<br/><span>${escapeHtml(seg.name)} (${escapeHtml(statusText)})</span></div>`,
+        { sticky: true }
+      );
+
+      const segPopup = document.createElement('div');
+      segPopup.className = 'min-w-[210px] text-slate-900';
+
+      const segHeader = document.createElement('div');
+      segHeader.className = 'text-xs text-slate-500 font-mono mb-0.5';
+      segHeader.textContent = `${seg.code} · ${seg.cableType} · ${seg.cableCapacity} Core`;
+
+      const segTitle = document.createElement('div');
+      segTitle.className = 'text-sm font-semibold text-slate-900 mb-1';
+      segTitle.textContent = seg.name;
+
+      const segMeta = document.createElement('div');
+      segMeta.className = 'text-xs font-mono text-slate-600 tabular-nums mb-2';
+      segMeta.textContent = `${seg.lengthKm.toFixed(3)} KM · Status: ${statusText}`;
+
+      segPopup.append(segHeader, segTitle, segMeta);
+
+      if (onTraceFromSegmentRef.current) {
+        const traceBtn = document.createElement('button');
+        traceBtn.type = 'button';
+        traceBtn.className =
+          'w-full px-3 py-1.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-md transition-colors cursor-pointer';
+        traceBtn.textContent = 'Lacak Fiber Cut di Jalur Ini';
+        traceBtn.onclick = () => {
+          onTraceFromSegmentRef.current?.(seg);
+          line.closePopup();
+        };
+        segPopup.append(traceBtn);
+      }
+
+      line.bindPopup(segPopup);
+
+      line.on('click', (e) => {
+        if (mapMode !== 'view') return;
+        L.DomEvent.stopPropagation(e);
+        onSelectSegmentRef.current(seg);
+        if (!hasActiveChain) {
+          line.openPopup(e.latlng);
+        }
+      });
+    }
+
+    // 2. Network nodes (DC / OLT / ODC / JB / Shelter / Cabang)
+    for (const node of nodes) {
+      const isOrigin = node.id === originNodeId;
+      const marker = L.marker([node.lat, node.lng], {
+        icon: createNodeIcon(node, isOrigin),
+        zIndexOffset: isOrigin ? 600 : node.type === 'DC' ? 400 : 200,
+      }).addTo(group);
+
+      const popupContainer = document.createElement('div');
+      popupContainer.className = 'min-w-[210px] text-slate-900';
+
+      const header = document.createElement('div');
+      header.className = 'text-xs text-slate-500 font-mono mb-0.5';
+      header.textContent = `${node.code} · ${node.type}`;
+
+      const title = document.createElement('div');
+      title.className = 'text-sm font-semibold text-slate-900 mb-1';
+      title.textContent = node.name;
+
+      const coords = document.createElement('div');
+      coords.className = 'text-xs font-mono text-slate-600 tabular-nums mb-1.5';
+      coords.textContent = `${node.lat.toFixed(6)}, ${node.lng.toFixed(6)}`;
+
+      const addr = document.createElement('div');
+      addr.className = 'text-xs text-slate-600 mb-2.5';
+      addr.textContent = node.address || node.description || 'Titik simpul jaringan fiber optik';
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className =
+        'w-full px-3 py-1.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-md transition-colors cursor-pointer';
+      btn.textContent = isOrigin ? 'Sedang Jadi Asal Ukur OTDR' : 'Jadikan Titik Asal Ukur OTDR';
+      btn.onclick = () => {
+        onSelectOriginRef.current(node.id);
+        marker.closePopup();
+      };
+
+      popupContainer.append(header, title, coords, addr, btn);
+      marker.bindPopup(popupContainer);
+    }
+
+    // 3. Interpolated OTDR Cut Pin
+    if (traceResult) {
+      const cutMarker = L.marker([traceResult.lat, traceResult.lng], {
+        icon: createCutIcon(),
+        zIndexOffset: 1000,
+      }).addTo(group);
+
+      const box = document.createElement('div');
+      box.className = 'min-w-[220px]';
+
+      const kicker = document.createElement('div');
+      kicker.className = 'text-xs font-semibold text-red-700 mb-0.5';
+      kicker.textContent = 'Estimasi Titik Putus OTDR';
+
+      const segTitle = document.createElement('div');
+      segTitle.className = 'text-sm font-semibold text-slate-900 mb-1';
+      segTitle.textContent = `${traceResult.cutSegmentCode} · ${traceResult.cutSegmentName}`;
+
+      const metrics = document.createElement('div');
+      metrics.className = 'text-xs font-mono text-slate-600 tabular-nums space-y-0.5 mb-2.5';
+      metrics.textContent = `OTDR: ${traceResult.otdrDistanceKm.toFixed(3)} KM / ${traceResult.totalChainKm.toFixed(3)} KM | ${traceResult.lat.toFixed(6)}, ${traceResult.lng.toFixed(6)}`;
+
+      const link = document.createElement('a');
+      link.href = traceResult.googleMapsUrl;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.className =
+        'block text-center w-full px-3 py-1.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-md';
+      link.textContent = 'Buka Lokasi di Google Maps';
+
+      box.append(kicker, segTitle, metrics, link);
+      cutMarker.bindPopup(box).openPopup();
+    }
+
+    // Fit map bounds once on first load
+    if (!fittedOnceRef.current && nodes.length > 0) {
+      const bounds = L.latLngBounds(nodes.map((n) => [n.lat, n.lng] as [number, number]));
+      map.fitBounds(bounds, { padding: [48, 48], maxZoom: 13 });
+      fittedOnceRef.current = true;
+    }
+  }, [nodes, segments, activeChainSegmentIds, originNodeId, traceResult, mapMode]);
+
+  // Render live draft points when drawing segment or placing node manually
+  useEffect(() => {
+    const group = draftRef.current;
+    if (!group) return;
+    group.clearLayers();
+
+    if (draftPoints.length > 0) {
+      const latlngs: L.LatLngExpression[] = draftPoints.map((p) => [p.lat, p.lng]);
+      L.polyline(latlngs, {
+        color: '#0f766e',
+        weight: 4,
+        dashArray: '6 6',
+      }).addTo(group);
+
+      draftPoints.forEach((p, idx) => {
+        L.circleMarker([p.lat, p.lng], {
+          radius: 5,
+          color: '#0f766e',
+          fillColor: idx === 0 ? '#0f766e' : '#ffffff',
+          fillOpacity: 1,
+          weight: 2,
+        }).addTo(group);
+      });
+    }
+
+    if (draftNodePoint) {
+      L.circleMarker([draftNodePoint.lat, draftNodePoint.lng], {
+        radius: 9,
+        color: '#0f766e',
+        fillColor: '#14b8a6',
+        fillOpacity: 0.45,
+        weight: 2,
+      }).addTo(group);
+    }
+  }, [draftPoints, draftNodePoint]);
+
+  return (
+    <div
+      ref={containerRef}
+      className="w-full h-full min-h-[420px] bg-slate-100 rounded-none"
+      aria-label="Peta GIS OpenStreetMap tracer_fiber_cut"
+    />
+  );
+}

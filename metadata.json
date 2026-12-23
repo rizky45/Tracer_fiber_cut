@@ -1,0 +1,6 @@
+{
+  "name": "tracer_fiber_cut",
+  "description": "Sistem GIS pelacakan titik putus kabel fiber optik multi-segmen berbasis OpenStreetMap, kalkulasi OTDR berantai (KM), manajemen core per core, impor KMZ/KML, notifikasi Telegram, serta cetak biru MySQL offline untuk Raspberry Pi 3 dan Apache2.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
