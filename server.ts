@@ -1254,6 +1254,87 @@ app.get('/api/bootstrap', requireAuth, (_req, res) => {
   });
 });
 
+// --- ADMIN DATABASE BACKUP EXPORT (JSON / SQL, excludes passwords, sessions & secrets) ---
+function escapeSqlVal(val: unknown): string {
+  if (val === null || val === undefined) return 'NULL';
+  if (typeof val === 'number' && Number.isFinite(val)) return String(val);
+  if (typeof val === 'boolean') return val ? '1' : '0';
+  const s = String(val)
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\0/g, '\\0');
+  return `'${s}'`;
+}
+
+app.get('/api/backup/export', requireAdmin, (req, res) => {
+  const format = String(req.query.format || 'json').toLowerCase() === 'sql' ? 'sql' : 'json';
+  const exportedAt = new Date().toISOString();
+  const stamp = exportedAt.replace(/[:.]/g, '-').slice(0, 19);
+  const freshRoutes = routes.map((r) => ({
+    ...r,
+    totalLengthKm: computeRouteLength(r.segmentIds),
+  }));
+
+  const payload = {
+    app: 'tracer_fiber_cut',
+    version: '1.0',
+    exportedAt,
+    summary: {
+      nodes: nodes.length,
+      segments: segments.length,
+      routes: freshRoutes.length,
+      cores: cores.length,
+      splices: splices.length,
+      otbs: otbs.length,
+      incidents: incidents.length,
+    },
+    data: {
+      nodes,
+      segments,
+      routes: freshRoutes,
+      cores,
+      splices,
+      otbs,
+      incidents,
+    },
+  };
+
+  if (format === 'sql') {
+    const lines: string[] = [
+      `-- tracer_fiber_cut backup snapshot (preview)`,
+      `-- Exported at: ${exportedAt}`,
+      `-- Excludes users password hashes, sessions, and telegram tokens`,
+      'SET NAMES utf8mb4;',
+      'SET FOREIGN_KEY_CHECKS = 0;',
+      '',
+    ];
+    for (const n of nodes) {
+      lines.push(
+        `INSERT INTO network_nodes (node_code, name, node_type, latitude, longitude, address, description, can_be_otdr_origin) VALUES (${escapeSqlVal(n.code)}, ${escapeSqlVal(n.name)}, ${escapeSqlVal(n.type)}, ${escapeSqlVal(n.lat)}, ${escapeSqlVal(n.lng)}, ${escapeSqlVal(n.address)}, ${escapeSqlVal(n.description)}, ${escapeSqlVal(n.canBeOtdrOrigin)});`
+      );
+    }
+    lines.push('');
+    for (const s of segments) {
+      lines.push(
+        `INSERT INTO cable_segments (segment_code, name, cable_type, installation_type, cable_capacity, geo_length_km, slack_km, status, notes) VALUES (${escapeSqlVal(s.code)}, ${escapeSqlVal(s.name)}, ${escapeSqlVal(s.cableType)}, ${escapeSqlVal(s.installationType)}, ${escapeSqlVal(s.cableCapacity)}, ${escapeSqlVal(s.lengthKm)}, ${escapeSqlVal(s.slackKm)}, ${escapeSqlVal(s.status)}, ${escapeSqlVal(s.notes)});`
+      );
+    }
+    lines.push('', 'SET FOREIGN_KEY_CHECKS = 1;', '');
+    const sqlText = lines.join('\n');
+    res.setHeader('Content-Type', 'application/sql; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="backup_tracer_fiber_cut_${stamp}.sql"`);
+    res.send(sqlText);
+    return;
+  }
+
+  const jsonText = JSON.stringify(payload, null, 2);
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="backup_tracer_fiber_cut_${stamp}.json"`);
+  res.send(jsonText);
+});
+
 // --- NODES CRUD ---
 const ALLOWED_NODE_TYPES: ReadonlySet<NodeType> = new Set([
   'DC',

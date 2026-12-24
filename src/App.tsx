@@ -13,6 +13,7 @@ import {
   Layers,
 } from 'lucide-react';
 import { AuthGate } from './components/AuthGate.tsx';
+import { BackupDriveGmailPanel } from './components/BackupDriveGmailPanel.tsx';
 import { BlueprintsHubPanel } from './components/BlueprintsHubPanel.tsx';
 import { CoresAnalyticsPanel } from './components/CoresAnalyticsPanel.tsx';
 import { FiberMap, type MapMode, type TileLayerStyle } from './components/FiberMap.tsx';
@@ -45,7 +46,7 @@ import type {
   TraceResult,
 } from './types.ts';
 
-type AppView = 'map' | 'trace' | 'network' | 'cores' | 'reports' | 'users' | 'blueprints';
+type AppView = 'map' | 'trace' | 'network' | 'cores' | 'reports' | 'backup' | 'users' | 'blueprints';
 
 export default function App() {
   const [authState, setAuthState] = useState<AuthStateResponse | null>(null);
@@ -613,6 +614,7 @@ export default function App() {
     { id: 'reports', label: 'Rekap Harian' },
     ...(isAdmin
       ? ([
+          { id: 'backup', label: 'Backup Drive' },
           { id: 'users', label: 'Pengguna' },
           { id: 'blueprints', label: 'Blueprint RPi3' },
         ] as const)
@@ -1551,6 +1553,23 @@ export default function App() {
                 setView('map');
                 handleFocusCoords(lat, lng, 15);
               }}
+            />
+          </div>
+        )}
+
+        {isAdmin && view === 'backup' && (
+          <div className="flex-1 overflow-y-auto">
+            <BackupDriveGmailPanel
+              stats={{
+                nodes: nodes.length,
+                segments: segments.length,
+                routes: routes.length,
+                cores: cores.length,
+                splices: splices.length,
+                otbs: otbs.length,
+                incidents: incidents.length,
+              }}
+              onToast={showToast}
             />
           </div>
         )}

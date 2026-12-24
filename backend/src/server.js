@@ -619,6 +619,91 @@ app.delete('/api/users/:id', requireAdmin, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+// --- ADMIN DATABASE BACKUP EXPORT (JSON / SQL, excludes passwords, sessions & secrets) ---
+function escapeSqlVal(val) {
+  if (val === null || val === undefined) return 'NULL';
+  if (val instanceof Date) {
+    return `'${val.toISOString().slice(0, 19).replace('T', ' ')}'`;
+  }
+  if (typeof val === 'number' && Number.isFinite(val)) return String(val);
+  if (typeof val === 'boolean') return val ? '1' : '0';
+  if (Buffer.isBuffer(val)) return `X'${val.toString('hex')}'`;
+  const s = String(val)
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\0/g, '\\0');
+  return `'${s}'`;
+}
+
+app.get('/api/backup/export', requireAdmin, wrap(async (req, res) => {
+  const format = String((req.query && req.query.format) || 'json').toLowerCase() === 'sql' ? 'sql' : 'json';
+  const exportedAt = new Date().toISOString();
+  const stamp = exportedAt.replace(/[:.]/g, '-').slice(0, 19);
+
+  // Explicit allowlist of operational tables (never exports users password hashes, user_sessions, or telegram_settings tokens)
+  const backupTables = [
+    'network_nodes',
+    'cable_segments',
+    'segment_coordinates',
+    'backbone_routes',
+    'route_segments',
+    'fiber_cores',
+    'core_splices',
+    'dc_otbs',
+    'fiber_cut_events',
+  ];
+
+  const tablesData = {};
+  const summary = {};
+  for (const tbl of backupTables) {
+    const [rows] = await pool.query(`SELECT * FROM \`${tbl}\``);
+    tablesData[tbl] = rows;
+    summary[tbl] = rows.length;
+  }
+
+  if (format === 'sql') {
+    const lines = [
+      `-- tracer_fiber_cut MySQL backup dump`,
+      `-- Exported at: ${exportedAt}`,
+      `-- Excludes users password hashes, user_sessions, and telegram_settings tokens`,
+      'SET NAMES utf8mb4;',
+      'SET FOREIGN_KEY_CHECKS = 0;',
+      '',
+    ];
+    for (const tbl of backupTables) {
+      const rows = tablesData[tbl];
+      lines.push(`-- Table: ${tbl} (${rows.length} rows)`);
+      if (rows.length > 0) {
+        const cols = Object.keys(rows[0]);
+        const colSql = cols.map((c) => `\`${c}\``).join(', ');
+        for (const r of rows) {
+          const valsSql = cols.map((c) => escapeSqlVal(r[c])).join(', ');
+          lines.push(`REPLACE INTO \`${tbl}\` (${colSql}) VALUES (${valsSql});`);
+        }
+      }
+      lines.push('');
+    }
+    lines.push('SET FOREIGN_KEY_CHECKS = 1;', '');
+    res.setHeader('Content-Type', 'application/sql; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="backup_tracer_fiber_cut_${stamp}.sql"`);
+    res.send(lines.join('\n'));
+    return;
+  }
+
+  const payload = {
+    app: 'tracer_fiber_cut',
+    version: '1.0',
+    exportedAt,
+    summary,
+    tables: tablesData,
+  };
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="backup_tracer_fiber_cut_${stamp}.json"`);
+  res.send(JSON.stringify(payload, null, 2));
+}));
+
 // --- BOOTSTRAP ---
 app.get('/api/bootstrap', requireAuth, wrap(async (_req, res) => {
   const { nodes, segments, routes } = await loadAllNetworkData();
