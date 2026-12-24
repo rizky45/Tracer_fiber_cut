@@ -1,0 +1,19 @@
+{
+  "name": "tracer_fiber_cut-backend",
+  "version": "1.0.0",
+  "description": "Backend Express + MySQL offline server untuk Raspberry Pi 3 (32-bit armv7l, Node.js v16.20.2, npm v8.19.4)",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=16.14.0 <23.0.0",
+    "npm": ">=8.0.0"
+  },
+  "scripts": {
+    "start": "node --max-old-space-size=384 src/server.js",
+    "check": "node -e \"require('./src/services/geoService'); console.log('geoService OK')\""
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "express": "^4.21.2",
+    "mysql2": "^3.11.4"
+  }
+}
