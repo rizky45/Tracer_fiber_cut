@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Cable,
   Check,
   MapPin,
+  Pencil,
   Plus,
+  Search,
   Undo2,
   Upload,
   X,
@@ -15,6 +18,7 @@ import { CoresAnalyticsPanel } from './components/CoresAnalyticsPanel.tsx';
 import { FiberMap, type MapMode, type TileLayerStyle } from './components/FiberMap.tsx';
 import { NetworkManagerPanel } from './components/NetworkManagerPanel.tsx';
 import { NodeDetailModal } from './components/NodeDetailModal.tsx';
+import { QuickEditEntityModal, type QuickEditTarget } from './components/QuickEditEntityModal.tsx';
 import { ReportsTelegramPanel } from './components/ReportsTelegramPanel.tsx';
 import { TracerSidebar, type TracerChainMode } from './components/TracerSidebar.tsx';
 import { UsersPanel } from './components/UsersPanel.tsx';
@@ -57,6 +61,9 @@ export default function App() {
   const [splices, setSplices] = useState<CoreSplice[]>([]);
   const [otbs, setOtbs] = useState<DcOtb[]>([]);
   const [activeNodeDetailId, setActiveNodeDetailId] = useState<string | null>(null);
+  const [quickEditTarget, setQuickEditTarget] = useState<QuickEditTarget | null>(null);
+  const [mapSearchQuery, setMapSearchQuery] = useState('');
+  const [mapSearchOpen, setMapSearchOpen] = useState(false);
   const [incidents, setIncidents] = useState<FiberCutEvent[]>([]);
   const [telegram, setTelegram] = useState<TelegramConfigPublic>({
     configured: false,
@@ -189,6 +196,29 @@ export default function App() {
     () => segments.reduce((sum, s) => sum + Number(s.lengthKm || 0), 0),
     [segments]
   );
+
+  const mapSearchMatches = useMemo(() => {
+    const q = mapSearchQuery.trim().toLowerCase();
+    if (!q) return { nodes: [] as NetworkNode[], segments: [] as CableSegment[] };
+    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+    const matchedNodes = nodes
+      .filter((n) =>
+        `${n.code} ${n.name} ${n.type} ${n.address || ''} ${n.description || ''}`
+          .toLowerCase()
+          .includes(q)
+      )
+      .slice(0, 6);
+    const matchedSegments = segments
+      .filter((s) => {
+        const fn = nodeMap.get(s.fromNodeId);
+        const tn = nodeMap.get(s.toNodeId);
+        return `${s.code} ${s.name} ${s.cableType} ${fn?.code ?? ''} ${fn?.name ?? ''} ${tn?.code ?? ''} ${tn?.name ?? ''}`
+          .toLowerCase()
+          .includes(q);
+      })
+      .slice(0, 6);
+    return { nodes: matchedNodes, segments: matchedSegments };
+  }, [mapSearchQuery, nodes, segments]);
 
   const handleFocusCoords = useCallback((lat: number, lng: number, zoom = 15) => {
     setFocusTarget({ lat, lng, zoom, key: Date.now() });
@@ -736,6 +766,150 @@ export default function App() {
                     <Upload className="w-3.5 h-3.5" />
                     Upload KMZ/KML
                   </button>
+
+                  {/* Map Search Box (Cari Node / Segmen & Ganti Nama) */}
+                  <div className="relative w-56 sm:w-64">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={mapSearchQuery}
+                      onFocus={() => setMapSearchOpen(true)}
+                      onBlur={() => {
+                        setTimeout(() => setMapSearchOpen(false), 180);
+                      }}
+                      onChange={(e) => {
+                        setMapSearchQuery(e.target.value);
+                        setMapSearchOpen(true);
+                      }}
+                      placeholder="Cari node / segmen di peta..."
+                      className="w-full pl-8 pr-7 py-1.5 text-xs bg-white/95 border border-slate-200 rounded-lg shadow-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600"
+                    />
+                    {mapSearchQuery && (
+                      <button
+                        type="button"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          setMapSearchQuery('');
+                          setMapSearchOpen(false);
+                        }}
+                        className="p-0.5 text-slate-400 hover:text-slate-700 absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer"
+                        aria-label="Hapus pencarian peta"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+
+                    {mapSearchOpen && mapSearchQuery.trim() !== '' && (
+                      <div className="absolute left-0 right-0 mt-1.5 bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden max-h-80 overflow-y-auto z-[700]">
+                        {mapSearchMatches.nodes.length === 0 && mapSearchMatches.segments.length === 0 ? (
+                          <div className="px-3 py-4 text-center text-xs text-slate-500">
+                            Tidak ditemukan &ldquo;{mapSearchQuery}&rdquo;.
+                          </div>
+                        ) : (
+                          <>
+                            {mapSearchMatches.nodes.length > 0 && (
+                              <div>
+                                <div className="px-3 py-1.5 bg-slate-50 border-b border-slate-100 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                                  Titik Node ({mapSearchMatches.nodes.length})
+                                </div>
+                                {mapSearchMatches.nodes.map((n) => (
+                                  <div
+                                    key={n.id}
+                                    className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-100 last:border-b-0 hover:bg-teal-50/60"
+                                  >
+                                    <button
+                                      type="button"
+                                      onMouseDown={(e) => e.preventDefault()}
+                                      onClick={() => {
+                                        handleFocusCoords(n.lat, n.lng, 16);
+                                        setMapSearchOpen(false);
+                                      }}
+                                      className="flex items-start gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                                    >
+                                      <MapPin className="w-3.5 h-3.5 text-teal-700 shrink-0 mt-0.5" />
+                                      <div className="min-w-0">
+                                        <div className="text-xs font-semibold text-slate-900 truncate">
+                                          {n.name}
+                                        </div>
+                                        <div className="text-[10px] font-mono text-slate-500 truncate">
+                                          {n.code} · {n.type}
+                                        </div>
+                                      </div>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onMouseDown={(e) => e.preventDefault()}
+                                      onClick={() => {
+                                        handleFocusCoords(n.lat, n.lng, 16);
+                                        setQuickEditTarget({ kind: 'node', node: n });
+                                        setMapSearchOpen(false);
+                                      }}
+                                      className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-md shrink-0 cursor-pointer"
+                                      title="Edit / Ganti nama node"
+                                    >
+                                      <Pencil className="w-3 h-3" />
+                                      Edit
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            {mapSearchMatches.segments.length > 0 && (
+                              <div>
+                                <div className="px-3 py-1.5 bg-slate-50 border-y border-slate-100 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                                  Segmen Kabel ({mapSearchMatches.segments.length})
+                                </div>
+                                {mapSearchMatches.segments.map((s) => {
+                                  const mid = s.points[Math.floor(s.points.length / 2)] ?? s.points[0];
+                                  return (
+                                    <div
+                                      key={s.id}
+                                      className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-100 last:border-b-0 hover:bg-sky-50/60"
+                                    >
+                                      <button
+                                        type="button"
+                                        onMouseDown={(e) => e.preventDefault()}
+                                        onClick={() => {
+                                          if (mid) handleFocusCoords(mid.lat, mid.lng, 15);
+                                          setMapSearchOpen(false);
+                                        }}
+                                        className="flex items-start gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                                      >
+                                        <Cable className="w-3.5 h-3.5 text-sky-700 shrink-0 mt-0.5" />
+                                        <div className="min-w-0">
+                                          <div className="text-xs font-semibold text-slate-900 truncate">
+                                            {s.name}
+                                          </div>
+                                          <div className="text-[10px] font-mono text-slate-500 truncate">
+                                            {s.code} · {s.lengthKm.toFixed(2)} KM
+                                          </div>
+                                        </div>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onMouseDown={(e) => e.preventDefault()}
+                                        onClick={() => {
+                                          if (mid) handleFocusCoords(mid.lat, mid.lng, 15);
+                                          setQuickEditTarget({ kind: 'segment', segment: s });
+                                          setMapSearchOpen(false);
+                                        }}
+                                        className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-sky-800 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-md shrink-0 cursor-pointer"
+                                        title="Edit / Ganti nama segmen"
+                                      >
+                                        <Pencil className="w-3 h-3" />
+                                        Edit
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 <div className="pointer-events-auto inline-flex items-center gap-1 p-0.5 bg-white border border-slate-200 rounded-lg shadow-sm">
@@ -1163,6 +1337,8 @@ export default function App() {
                   setView('trace');
                 }}
                 onEditSegmentPath={startEditSegmentPath}
+                onEditSegmentMeta={(seg) => setQuickEditTarget({ kind: 'segment', segment: seg })}
+                onEditNode={(n) => setQuickEditTarget({ kind: 'node', node: n })}
                 onOpenNodeDetail={(n) => setActiveNodeDetailId(n.id)}
                 onSplitSegmentAtNode={(seg, node) => {
                   void handleSplitSegmentAtNode(seg, node);
@@ -1515,6 +1691,31 @@ export default function App() {
             />
           );
         })()}
+
+      {/* Quick Rename / Edit Node or Segment Modal (triggered from Map Search or Map Popups) */}
+      {quickEditTarget && (
+        <QuickEditEntityModal
+          target={quickEditTarget}
+          nodes={nodes}
+          onClose={() => setQuickEditTarget(null)}
+          onSaveNode={async (id, payload) => {
+            await apiRequest(`/api/nodes/${id}`, {
+              method: 'PUT',
+              body: JSON.stringify(payload),
+            });
+            await loadBootstrap();
+            showToast('ok', `Node ${payload.code} (${payload.name}) berhasil diperbarui.`);
+          }}
+          onSaveSegment={async (id, payload) => {
+            await apiRequest(`/api/segments/${id}`, {
+              method: 'PUT',
+              body: JSON.stringify(payload),
+            });
+            await loadBootstrap();
+            showToast('ok', `Segmen ${payload.code} (${payload.name}) berhasil diperbarui.`);
+          }}
+        />
+      )}
     </div>
   );
 }

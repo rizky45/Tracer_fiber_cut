@@ -6,8 +6,10 @@ import {
   Pencil,
   Plus,
   Save,
+  Search,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { exportNetworkToKml } from '../lib/geo.ts';
 import { parseKmzOrKmlFile } from '../lib/kmzParser.ts';
@@ -95,6 +97,9 @@ export function NetworkManagerPanel({
   onJumpToMap,
 }: NetworkManagerPanelProps) {
   const [subTab, setSubTab] = useState<'routes' | 'segments' | 'nodes'>('routes');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [nodeTypeFilter, setNodeTypeFilter] = useState<'ALL' | NodeType>('ALL');
+  const [segmentFilter, setSegmentFilter] = useState<'ALL' | 'Backbone' | 'Feeder' | 'Branch' | 'cut' | 'warning'>('ALL');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [importMsg, setImportMsg] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
@@ -146,6 +151,42 @@ export function NetworkManagerPanel({
 
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const segMap = useMemo(() => new Map(segments.map((s) => [s.id, s])), [segments]);
+
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+
+  const filteredRoutes = useMemo(() => {
+    if (!normalizedQuery) return routes;
+    return routes.filter((r) => {
+      const origin = nodeMap.get(r.originNodeId);
+      const segCodes = r.segmentIds.map((id) => segMap.get(id)?.code ?? '').join(' ');
+      const haystack = `${r.code} ${r.name} ${r.description || ''} ${origin?.code ?? ''} ${origin?.name ?? ''} ${segCodes}`.toLowerCase();
+      return haystack.includes(normalizedQuery);
+    });
+  }, [routes, normalizedQuery, nodeMap, segMap]);
+
+  const filteredSegments = useMemo(() => {
+    return segments.filter((s) => {
+      if (segmentFilter === 'Backbone' || segmentFilter === 'Feeder' || segmentFilter === 'Branch') {
+        if (s.cableType !== segmentFilter) return false;
+      } else if (segmentFilter === 'cut' || segmentFilter === 'warning') {
+        if (s.status !== segmentFilter) return false;
+      }
+      if (!normalizedQuery) return true;
+      const fromN = nodeMap.get(s.fromNodeId);
+      const toN = nodeMap.get(s.toNodeId);
+      const haystack = `${s.code} ${s.name} ${s.cableType} ${s.status} ${s.notes || ''} ${fromN?.code ?? ''} ${fromN?.name ?? ''} ${toN?.code ?? ''} ${toN?.name ?? ''}`.toLowerCase();
+      return haystack.includes(normalizedQuery);
+    });
+  }, [segments, segmentFilter, normalizedQuery, nodeMap]);
+
+  const filteredNodes = useMemo(() => {
+    return nodes.filter((n) => {
+      if (nodeTypeFilter !== 'ALL' && n.type !== nodeTypeFilter) return false;
+      if (!normalizedQuery) return true;
+      const haystack = `${n.code} ${n.name} ${n.type} ${n.address || ''} ${n.description || ''} ${n.lat} ${n.lng}`.toLowerCase();
+      return haystack.includes(normalizedQuery);
+    });
+  }, [nodes, nodeTypeFilter, normalizedQuery]);
 
   const tailNodeId = useMemo(() => {
     let curr = routeOrigin || nodes[0]?.id || '';
@@ -490,6 +531,79 @@ export function NetworkManagerPanel({
         )}
       </div>
 
+      {/* Search & Filter Toolbar */}
+      <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 bg-white border border-slate-200 rounded-xl px-3.5 py-2.5">
+        <div className="relative flex-1">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder={
+              subTab === 'routes'
+                ? 'Cari kode rute, nama rute, atau segmen...'
+                : subTab === 'segments'
+                ? 'Cari kode/nama segmen, node asal/tujuan, atau tipe...'
+                : 'Cari kode node, nama JB/ODC/DC, alamat, atau koordinat...'
+            }
+            className="w-full pl-9 pr-8 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              className="p-1 text-slate-400 hover:text-slate-700 absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer"
+              aria-label="Hapus pencarian"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
+        {subTab === 'nodes' && (
+          <select
+            value={nodeTypeFilter}
+            onChange={(e) => setNodeTypeFilter(e.target.value as 'ALL' | NodeType)}
+            className="px-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-700 focus:outline-none focus:border-teal-600"
+          >
+            <option value="ALL">Semua Tipe Node</option>
+            <option value="DC">DC</option>
+            <option value="OLT">OLT</option>
+            <option value="ODC">ODC</option>
+            <option value="JB">JB</option>
+            <option value="SHELTER">SHELTER</option>
+            <option value="CABANG">CABANG</option>
+          </select>
+        )}
+
+        {subTab === 'segments' && (
+          <select
+            value={segmentFilter}
+            onChange={(e) =>
+              setSegmentFilter(
+                e.target.value as 'ALL' | 'Backbone' | 'Feeder' | 'Branch' | 'cut' | 'warning'
+              )
+            }
+            className="px-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-700 focus:outline-none focus:border-teal-600"
+          >
+            <option value="ALL">Semua Tipe &amp; Status</option>
+            <option value="Backbone">Backbone</option>
+            <option value="Feeder">Feeder</option>
+            <option value="Branch">Branch</option>
+            <option value="cut">Status: Putus</option>
+            <option value="warning">Status: Redaman Tinggi</option>
+          </select>
+        )}
+
+        <div className="text-[11px] text-slate-500 font-mono tabular-nums whitespace-nowrap">
+          {subTab === 'routes'
+            ? `${filteredRoutes.length}/${routes.length} rute`
+            : subTab === 'segments'
+            ? `${filteredSegments.length}/${segments.length} segmen`
+            : `${filteredNodes.length}/${nodes.length} node`}
+        </div>
+      </div>
+
       {/* Routes Tab */}
       {subTab === 'routes' && (
         <div className="space-y-4">
@@ -681,7 +795,14 @@ export function NetworkManagerPanel({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {routes.map((r) => {
+                  {filteredRoutes.length === 0 && (
+                    <tr>
+                      <td colSpan={5} className="px-4 py-8 text-center text-xs text-slate-500">
+                        Tidak ada rute yang cocok dengan pencarian &ldquo;{searchQuery}&rdquo;.
+                      </td>
+                    </tr>
+                  )}
+                  {filteredRoutes.map((r) => {
                     const origin = nodeMap.get(r.originNodeId);
                     return (
                       <tr key={r.id} className="hover:bg-slate-50">
@@ -966,7 +1087,14 @@ export function NetworkManagerPanel({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {segments.map((s) => {
+                  {filteredSegments.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-8 text-center text-xs text-slate-500">
+                        Tidak ada segmen yang cocok dengan pencarian / filter saat ini.
+                      </td>
+                    </tr>
+                  )}
+                  {filteredSegments.map((s) => {
                     const fromN = nodeMap.get(s.fromNodeId);
                     const toN = nodeMap.get(s.toNodeId);
                     const statusLabel =
@@ -1174,7 +1302,14 @@ export function NetworkManagerPanel({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {nodes.map((n) => (
+                  {filteredNodes.length === 0 && (
+                    <tr>
+                      <td colSpan={5} className="px-4 py-8 text-center text-xs text-slate-500">
+                        Tidak ada titik node yang cocok dengan pencarian / filter saat ini.
+                      </td>
+                    </tr>
+                  )}
+                  {filteredNodes.map((n) => (
                     <tr key={n.id} className="hover:bg-slate-50">
                       <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-900 whitespace-nowrap">
                         {n.code}

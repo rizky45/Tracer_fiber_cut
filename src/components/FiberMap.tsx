@@ -34,6 +34,8 @@ interface FiberMapProps {
   onSelectSegment: (segment: CableSegment) => void;
   onTraceFromSegment?: (segment: CableSegment) => void;
   onEditSegmentPath?: (segment: CableSegment) => void;
+  onEditSegmentMeta?: (segment: CableSegment) => void;
+  onEditNode?: (node: NetworkNode) => void;
   onOpenNodeDetail?: (node: NetworkNode) => void;
   onSplitSegmentAtNode?: (segment: CableSegment, node: NetworkNode) => void;
   onUpdateDraftPoint?: (index: number, pt: LatLngPoint, snappedNode?: NetworkNode) => void;
@@ -217,6 +219,8 @@ export function FiberMap({
   onSelectSegment,
   onTraceFromSegment,
   onEditSegmentPath,
+  onEditSegmentMeta,
+  onEditNode,
   onOpenNodeDetail,
   onSplitSegmentAtNode,
   onUpdateDraftPoint,
@@ -244,6 +248,8 @@ export function FiberMap({
   const onSelectSegmentRef = useRef(onSelectSegment);
   const onTraceFromSegmentRef = useRef(onTraceFromSegment);
   const onEditSegmentPathRef = useRef(onEditSegmentPath);
+  const onEditSegmentMetaRef = useRef(onEditSegmentMeta);
+  const onEditNodeRef = useRef(onEditNode);
   const onOpenNodeDetailRef = useRef(onOpenNodeDetail);
   const onSplitSegmentAtNodeRef = useRef(onSplitSegmentAtNode);
   const onUpdateDraftPointRef = useRef(onUpdateDraftPoint);
@@ -256,6 +262,8 @@ export function FiberMap({
   onSelectSegmentRef.current = onSelectSegment;
   onTraceFromSegmentRef.current = onTraceFromSegment;
   onEditSegmentPathRef.current = onEditSegmentPath;
+  onEditSegmentMetaRef.current = onEditSegmentMeta;
+  onEditNodeRef.current = onEditNode;
   onOpenNodeDetailRef.current = onOpenNodeDetail;
   onSplitSegmentAtNodeRef.current = onSplitSegmentAtNode;
   onUpdateDraftPointRef.current = onUpdateDraftPoint;
@@ -501,6 +509,19 @@ export function FiberMap({
         btnWrap.append(editPathBtn);
       }
 
+      if (onEditSegmentMetaRef.current) {
+        const editMetaBtn = document.createElement('button');
+        editMetaBtn.type = 'button';
+        editMetaBtn.className =
+          'w-full px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors cursor-pointer';
+        editMetaBtn.textContent = 'Edit / Ganti Nama Segmen';
+        editMetaBtn.onclick = () => {
+          onEditSegmentMetaRef.current?.(seg);
+          line.closePopup();
+        };
+        btnWrap.append(editMetaBtn);
+      }
+
       if (btnWrap.children.length > 0) {
         segPopup.append(btnWrap);
       }
@@ -629,6 +650,19 @@ export function FiberMap({
           marker.closePopup();
         };
         actions.append(targetBtn);
+      }
+
+      if (onEditNodeRef.current) {
+        const editNodeBtn = document.createElement('button');
+        editNodeBtn.type = 'button';
+        editNodeBtn.className =
+          'w-full px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors cursor-pointer';
+        editNodeBtn.textContent = 'Edit / Ganti Nama Node';
+        editNodeBtn.onclick = () => {
+          onEditNodeRef.current?.(node);
+          marker.closePopup();
+        };
+        actions.append(editNodeBtn);
       }
 
       popupContainer.append(header, title, coords, stats, actions);
