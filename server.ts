@@ -6,6 +6,7 @@ import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import {
   calculatePolylineLengthKm,
+  findAutoConnectedPaths,
   getFiberColorInfo,
   splitPolylineAtNode,
   traceOtdrCutAlongChain,
@@ -2034,6 +2035,37 @@ app.put('/api/cores/:id', requireAuth, (req, res) => {
   };
   cores[idx] = updated;
   res.json(updated);
+});
+
+// --- AUTO PATHFINDER (ORIGIN -> DESTINATION MULTI-BRANCH) ---
+app.post('/api/find-routes', requireAuth, (req, res) => {
+  const originNodeId = String(req.body?.originNodeId || '').trim();
+  const targetNodeId = String(req.body?.targetNodeId || '').trim();
+  const viaNodeId = req.body?.viaNodeId ? String(req.body.viaNodeId).trim() : null;
+  const excludedSegmentIds = Array.isArray(req.body?.excludedSegmentIds)
+    ? req.body.excludedSegmentIds.map((id: unknown) => String(id))
+    : [];
+  const maxPaths = Number(req.body?.maxPaths) || 5;
+
+  if (!originNodeId || !targetNodeId) {
+    res.status(400).json({ error: 'Titik asal dan titik akhir wajib dipilih.' });
+    return;
+  }
+  if (originNodeId === targetNodeId) {
+    res.status(400).json({ error: 'Titik asal dan titik akhir tidak boleh sama.' });
+    return;
+  }
+
+  const paths = findAutoConnectedPaths({
+    originNodeId,
+    targetNodeId,
+    segments,
+    viaNodeId,
+    excludedSegmentIds,
+    splices,
+    maxPaths,
+  });
+  res.json({ paths });
 });
 
 // --- MULTI-SEGMENT OTDR FIBER CUT TRACE ---

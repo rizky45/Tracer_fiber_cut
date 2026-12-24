@@ -191,6 +191,17 @@ export interface DcOtb {
   updatedAt: string;
 }
 
+export interface AutoPathCandidate {
+  id: string;
+  segmentIds: string[];
+  nodeIds: string[];
+  totalLengthKm: number;
+  segmentCount: number;
+  splicedTransitions: number;
+  totalTransitions: number;
+  hasFullSpliceContinuity: boolean;
+}
+
 export interface BootstrapData {
   nodes: NetworkNode[];
   segments: CableSegment[];

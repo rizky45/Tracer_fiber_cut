@@ -21,6 +21,7 @@ interface FiberMapProps {
   otbs?: DcOtb[];
   activeChainSegmentIds: string[];
   originNodeId: string | null;
+  targetNodeId?: string | null;
   traceResult: TraceResult | null;
   mapMode: MapMode;
   draftPoints: LatLngPoint[];
@@ -29,6 +30,7 @@ interface FiberMapProps {
   tileLayerStyle: TileLayerStyle;
   onMapClick: (pt: LatLngPoint) => void;
   onSelectOriginNode: (nodeId: string) => void;
+  onSelectTargetNode?: (nodeId: string) => void;
   onSelectSegment: (segment: CableSegment) => void;
   onTraceFromSegment?: (segment: CableSegment) => void;
   onEditSegmentPath?: (segment: CableSegment) => void;
@@ -50,7 +52,7 @@ const NODE_COLORS: Record<NodeType, { bg: string; border: string; label: string 
   CABANG: { bg: '#2563eb', border: '#ffffff', label: 'CAB' },
 };
 
-function createNodeIcon(node: NetworkNode, isOrigin: boolean, zoom: number) {
+function createNodeIcon(node: NetworkNode, isOrigin: boolean, isTarget: boolean, zoom: number) {
   const style = NODE_COLORS[node.type] ?? NODE_COLORS.JB;
   const isDc = node.type === 'DC';
   const isMajor = node.type === 'ODC' || node.type === 'OLT';
@@ -136,12 +138,14 @@ function createNodeIcon(node: NetworkNode, isOrigin: boolean, zoom: number) {
     radius = node.type === 'JB' ? '9999px' : '7px';
   }
 
-  if (isOrigin && !showLabel) {
+  if ((isOrigin || isTarget) && !showLabel) {
     size = Math.max(size + 6, 18);
   }
 
   const ring = isOrigin
-    ? 'box-shadow: 0 0 0 4px rgba(15, 118, 110, 0.4), 0 3px 8px rgba(15, 23, 42, 0.35);'
+    ? 'box-shadow: 0 0 0 4px rgba(15, 118, 110, 0.45), 0 3px 8px rgba(15, 23, 42, 0.35);'
+    : isTarget
+    ? 'box-shadow: 0 0 0 4px rgba(2, 132, 199, 0.45), 0 3px 8px rgba(15, 23, 42, 0.35);'
     : size <= 14
     ? 'box-shadow: 0 1px 3px rgba(15, 23, 42, 0.45);'
     : 'box-shadow: 0 2px 6px rgba(15, 23, 42, 0.3);';
@@ -200,6 +204,7 @@ export function FiberMap({
   otbs = [],
   activeChainSegmentIds,
   originNodeId,
+  targetNodeId = null,
   traceResult,
   mapMode,
   draftPoints,
@@ -208,6 +213,7 @@ export function FiberMap({
   tileLayerStyle,
   onMapClick,
   onSelectOriginNode,
+  onSelectTargetNode,
   onSelectSegment,
   onTraceFromSegment,
   onEditSegmentPath,
@@ -225,13 +231,16 @@ export function FiberMap({
   const labelLayerRef = useRef<L.TileLayer | null>(null);
   const layersRef = useRef<L.LayerGroup | null>(null);
   const draftRef = useRef<L.LayerGroup | null>(null);
-  const nodeMarkersRef = useRef<Array<{ marker: L.Marker; node: NetworkNode; isOrigin: boolean }>>([]);
+  const nodeMarkersRef = useRef<
+    Array<{ marker: L.Marker; node: NetworkNode; isOrigin: boolean; isTarget: boolean }>
+  >([]);
   const zoomRef = useRef(12);
   const [zoomLevel, setZoomLevel] = useState(12);
   const fittedOnceRef = useRef(false);
 
   const onMapClickRef = useRef(onMapClick);
   const onSelectOriginRef = useRef(onSelectOriginNode);
+  const onSelectTargetRef = useRef(onSelectTargetNode);
   const onSelectSegmentRef = useRef(onSelectSegment);
   const onTraceFromSegmentRef = useRef(onTraceFromSegment);
   const onEditSegmentPathRef = useRef(onEditSegmentPath);
@@ -243,6 +252,7 @@ export function FiberMap({
   const nodesRef = useRef(nodes);
   onMapClickRef.current = onMapClick;
   onSelectOriginRef.current = onSelectOriginNode;
+  onSelectTargetRef.current = onSelectTargetNode;
   onSelectSegmentRef.current = onSelectSegment;
   onTraceFromSegmentRef.current = onTraceFromSegment;
   onEditSegmentPathRef.current = onEditSegmentPath;
@@ -511,16 +521,17 @@ export function FiberMap({
     nodeMarkersRef.current = [];
     for (const node of nodes) {
       const isOrigin = node.id === originNodeId;
+      const isTarget = Boolean(targetNodeId && node.id === targetNodeId && !isOrigin);
       const marker = L.marker([node.lat, node.lng], {
-        icon: createNodeIcon(node, isOrigin, zoomRef.current),
-        zIndexOffset: isOrigin ? 600 : node.type === 'DC' ? 400 : node.type === 'ODC' || node.type === 'OLT' ? 300 : 200,
+        icon: createNodeIcon(node, isOrigin, isTarget, zoomRef.current),
+        zIndexOffset: isOrigin || isTarget ? 600 : node.type === 'DC' ? 400 : node.type === 'ODC' || node.type === 'OLT' ? 300 : 200,
       }).addTo(group);
 
       marker.bindTooltip(
         `<strong>${escapeHtml(node.code)}</strong> · ${escapeHtml(node.name)} (${escapeHtml(node.type)})`,
         { direction: 'top', offset: [0, -6] }
       );
-      nodeMarkersRef.current.push({ marker, node, isOrigin });
+      nodeMarkersRef.current.push({ marker, node, isOrigin, isTarget });
 
       const connectedSegs = segments.filter(
         (s) => s.fromNodeId === node.id || s.toNodeId === node.id
@@ -598,12 +609,27 @@ export function FiberMap({
       btn.type = 'button';
       btn.className =
         'w-full px-3 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-md transition-colors cursor-pointer';
-      btn.textContent = isOrigin ? 'Sedang Jadi Asal Ukur OTDR' : 'Jadikan Titik Asal Ukur OTDR';
+      btn.textContent = isOrigin ? 'Sedang Jadi Asal Ukur OTDR (A)' : 'Jadikan Titik Asal Ukur OTDR (A)';
       btn.onclick = () => {
         onSelectOriginRef.current(node.id);
         marker.closePopup();
       };
       actions.append(btn);
+
+      if (onSelectTargetRef.current) {
+        const targetBtn = document.createElement('button');
+        targetBtn.type = 'button';
+        targetBtn.className =
+          'w-full px-3 py-1.5 text-xs font-semibold text-sky-800 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-md transition-colors cursor-pointer';
+        targetBtn.textContent = isTarget
+          ? 'Sedang Jadi Titik Akhir / Tujuan (B)'
+          : 'Jadikan Titik Akhir / Tujuan (B)';
+        targetBtn.onclick = () => {
+          onSelectTargetRef.current?.(node.id);
+          marker.closePopup();
+        };
+        actions.append(targetBtn);
+      }
 
       popupContainer.append(header, title, coords, stats, actions);
       marker.bindPopup(popupContainer);
@@ -649,12 +675,12 @@ export function FiberMap({
       map.fitBounds(bounds, { padding: [48, 48], maxZoom: 13 });
       fittedOnceRef.current = true;
     }
-  }, [nodes, segments, splices, otbs, activeChainSegmentIds, originNodeId, traceResult, mapMode, editingSegmentId]);
+  }, [nodes, segments, splices, otbs, activeChainSegmentIds, originNodeId, targetNodeId, traceResult, mapMode, editingSegmentId]);
 
   // Smoothly resize node icons on zoom in/out without re-rendering polylines or closing popups
   useEffect(() => {
     for (const entry of nodeMarkersRef.current) {
-      entry.marker.setIcon(createNodeIcon(entry.node, entry.isOrigin, zoomLevel));
+      entry.marker.setIcon(createNodeIcon(entry.node, entry.isOrigin, entry.isTarget, zoomLevel));
     }
   }, [zoomLevel]);
 

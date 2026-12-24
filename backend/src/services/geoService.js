@@ -371,6 +371,224 @@ function splitPolylineAtNode(points, nodePoint) {
   return { firstPoints, secondPoints, distanceToLineKm: proj.distanceKm };
 }
 
+/**
+ * Automatically finds up to `maxPaths` loop-free connected paths between `originNodeId` and `targetNodeId`
+ * using Yen's K-shortest simple paths over undirected cable segments.
+ * Supports optional `viaNodeId` waypoint filtering and `excludedSegmentIds` for branched/ring networks.
+ */
+function findAutoConnectedPaths({
+  originNodeId,
+  targetNodeId,
+  segments,
+  viaNodeId = null,
+  excludedSegmentIds = [],
+  splices = [],
+  maxPaths = 5,
+}) {
+  const origin = String(originNodeId || '').trim();
+  const target = String(targetNodeId || '').trim();
+  const via = viaNodeId ? String(viaNodeId).trim() : '';
+  const limit = Math.min(8, Math.max(1, Number(maxPaths) || 5));
+
+  if (!origin || !target || origin === target) return [];
+
+  const excludedSet = new Set((excludedSegmentIds || []).map((id) => String(id)));
+  const adj = new Map();
+  const segById = new Map();
+
+  const addAdj = (nid, seg, neighbor) => {
+    if (!adj.has(nid)) adj.set(nid, []);
+    adj.get(nid).push({ seg, to: neighbor });
+  };
+
+  for (const s of segments || []) {
+    const sid = String(s.id);
+    const a = String(s.fromNodeId);
+    const b = String(s.toNodeId);
+    if (!a || !b || a === b || excludedSet.has(sid)) continue;
+    segById.set(sid, s);
+    addAdj(a, s, b);
+    addAdj(b, s, a);
+  }
+
+  // Build splice transition lookup: `${nodeId}|${segMin}|${segMax}`
+  const splicePairSet = new Set();
+  for (const sp of splices || []) {
+    if (sp.status === 'cut' || sp.status === 'spare') continue;
+    const sa = String(sp.segmentAId);
+    const sb = String(sp.segmentBId);
+    const pairKey = sa < sb ? `${String(sp.nodeId)}|${sa}|${sb}` : `${String(sp.nodeId)}|${sb}|${sa}`;
+    splicePairSet.add(pairKey);
+  }
+
+  const dijkstra = (start, end, bannedNodes, bannedEdges) => {
+    if (start === end) return { nodeIds: [start], segmentIds: [], totalLengthKm: 0 };
+    const dist = new Map([[start, 0]]);
+    const prev = new Map();
+    const visited = new Set();
+    const queue = [{ id: start, d: 0 }];
+
+    while (queue.length > 0) {
+      let bestIdx = 0;
+      for (let i = 1; i < queue.length; i += 1) {
+        if (queue[i].d < queue[bestIdx].d) bestIdx = i;
+      }
+      const curr = queue.splice(bestIdx, 1)[0];
+      if (visited.has(curr.id)) continue;
+      visited.add(curr.id);
+      if (curr.id === end) break;
+
+      const neighbors = adj.get(curr.id) || [];
+      for (const edge of neighbors) {
+        const sid = String(edge.seg.id);
+        if (bannedEdges.has(sid) || bannedNodes.has(edge.to) || visited.has(edge.to)) continue;
+        const w = Math.max(0.0001, Number(edge.seg.lengthKm) || 0.0001);
+        const nd = curr.d + w;
+        if (nd < (dist.has(edge.to) ? dist.get(edge.to) : Infinity)) {
+          dist.set(edge.to, nd);
+          prev.set(edge.to, { from: curr.id, segId: sid });
+          queue.push({ id: edge.to, d: nd });
+        }
+      }
+    }
+
+    if (!dist.has(end)) return null;
+    const nodeIds = [];
+    const segmentIds = [];
+    let walk = end;
+    while (walk !== start) {
+      nodeIds.push(walk);
+      const step = prev.get(walk);
+      if (!step) return null;
+      segmentIds.push(step.segId);
+      walk = step.from;
+    }
+    nodeIds.push(start);
+    nodeIds.reverse();
+    segmentIds.reverse();
+    return {
+      nodeIds,
+      segmentIds,
+      totalLengthKm: Number(
+        segmentIds.reduce((sum, id) => sum + (Number(segById.get(id) && segById.get(id).lengthKm) || 0), 0).toFixed(4)
+      ),
+    };
+  };
+
+  const yenKShortest = (start, end, kMax, extraBannedNodes = new Set()) => {
+    const first = dijkstra(start, end, extraBannedNodes, new Set());
+    if (!first) return [];
+    const found = [first];
+    const seenKeys = new Set([first.segmentIds.join('|')]);
+    const candidates = [];
+    const candKeys = new Set();
+
+    for (let k = 1; k < kMax; k += 1) {
+      const prevPath = found[k - 1];
+      for (let i = 0; i < prevPath.segmentIds.length; i += 1) {
+        const spurNode = prevPath.nodeIds[i];
+        const rootNodes = prevPath.nodeIds.slice(0, i + 1);
+        const rootSegs = prevPath.segmentIds.slice(0, i);
+
+        const bannedNodes = new Set(extraBannedNodes);
+        for (let r = 0; r < rootNodes.length - 1; r += 1) {
+          bannedNodes.add(rootNodes[r]);
+        }
+
+        const bannedEdges = new Set();
+        for (const p of found) {
+          if (p.segmentIds.length > i) {
+            let samePrefix = true;
+            for (let r = 0; r < i; r += 1) {
+              if (p.segmentIds[r] !== rootSegs[r]) {
+                samePrefix = false;
+                break;
+              }
+            }
+            if (samePrefix) bannedEdges.add(p.segmentIds[i]);
+          }
+        }
+
+        const spurPath = dijkstra(spurNode, end, bannedNodes, bannedEdges);
+        if (!spurPath) continue;
+
+        const totalNodeIds = rootNodes.slice(0, -1).concat(spurPath.nodeIds);
+        const totalSegIds = rootSegs.concat(spurPath.segmentIds);
+        const key = totalSegIds.join('|');
+        if (seenKeys.has(key) || candKeys.has(key)) continue;
+
+        const totalLengthKm = Number(
+          totalSegIds.reduce((sum, id) => sum + (Number(segById.get(id) && segById.get(id).lengthKm) || 0), 0).toFixed(4)
+        );
+        candKeys.add(key);
+        candidates.push({ nodeIds: totalNodeIds, segmentIds: totalSegIds, totalLengthKm });
+      }
+
+      if (candidates.length === 0) break;
+      candidates.sort((a, b) => a.totalLengthKm - b.totalLengthKm);
+      const nextBest = candidates.shift();
+      seenKeys.add(nextBest.segmentIds.join('|'));
+      found.push(nextBest);
+    }
+
+    return found;
+  };
+
+  let rawPaths = [];
+  if (via && via !== origin && via !== target) {
+    const firstLegs = yenKShortest(origin, via, 3, new Set([target]));
+    const secondLegs = yenKShortest(via, target, 3, new Set([origin]));
+    const combinedSeen = new Set();
+    for (const f of firstLegs) {
+      for (const s of secondLegs) {
+        const fInterior = new Set(f.nodeIds.slice(0, -1));
+        const hasNodeOverlap = s.nodeIds.slice(1).some((nid) => fInterior.has(nid));
+        if (hasNodeOverlap) continue;
+        const fSegSet = new Set(f.segmentIds);
+        if (s.segmentIds.some((sid) => fSegSet.has(sid))) continue;
+        const segIds = f.segmentIds.concat(s.segmentIds);
+        const key = segIds.join('|');
+        if (combinedSeen.has(key)) continue;
+        combinedSeen.add(key);
+        const totalLengthKm = Number(
+          segIds.reduce((sum, id) => sum + (Number(segById.get(id) && segById.get(id).lengthKm) || 0), 0).toFixed(4)
+        );
+        rawPaths.push({
+          nodeIds: f.nodeIds.slice(0, -1).concat(s.nodeIds),
+          segmentIds: segIds,
+          totalLengthKm,
+        });
+      }
+    }
+    rawPaths.sort((a, b) => a.totalLengthKm - b.totalLengthKm);
+    rawPaths = rawPaths.slice(0, limit);
+  } else {
+    rawPaths = yenKShortest(origin, target, limit);
+  }
+
+  return rawPaths.map((p, idx) => {
+    const totalTransitions = Math.max(0, p.segmentIds.length - 1);
+    let splicedTransitions = 0;
+    for (let i = 0; i < totalTransitions; i += 1) {
+      const jointNodeId = p.nodeIds[i + 1];
+      const sa = p.segmentIds[i];
+      const sb = p.segmentIds[i + 1];
+      const pairKey = sa < sb ? `${jointNodeId}|${sa}|${sb}` : `${jointNodeId}|${sb}|${sa}`;
+      if (splicePairSet.has(pairKey)) splicedTransitions += 1;
+    }
+    return {
+      id: `auto-${idx + 1}-${p.segmentIds.join('_').slice(0, 48)}`,
+      segmentIds: p.segmentIds,
+      nodeIds: p.nodeIds,
+      totalLengthKm: p.totalLengthKm,
+      segmentCount: p.segmentIds.length,
+      splicedTransitions,
+      totalTransitions,
+      hasFullSpliceContinuity: totalTransitions > 0 && splicedTransitions === totalTransitions,
+    };
+  });
+}
+
 module.exports = {
   FIBER_COLORS,
   getFiberColorInfo,
@@ -379,5 +597,6 @@ module.exports = {
   buildGoogleMapsUrl,
   findClosestPointOnPolyline,
   splitPolylineAtNode,
+  findAutoConnectedPaths,
   traceOtdrCutAlongChain,
 };

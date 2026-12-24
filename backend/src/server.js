@@ -5,6 +5,7 @@ const express = require('express');
 const pool = require('./config/database');
 const {
   calculatePolylineLengthKm,
+  findAutoConnectedPaths,
   getFiberColorInfo,
   haversineKm,
   splitPolylineAtNode,
@@ -1520,6 +1521,41 @@ app.put('/api/cores/:id', requireAuth, wrap(async (req, res) => {
     ]
   );
   res.json({ id: String(id), tubeNumber, tubeColor, coreColor, status });
+}));
+
+// --- AUTO PATHFINDER (ORIGIN -> DESTINATION MULTI-BRANCH) ---
+app.post('/api/find-routes', requireAuth, wrap(async (req, res) => {
+  const originNodeId = String((req.body && req.body.originNodeId) || '').trim();
+  const targetNodeId = String((req.body && req.body.targetNodeId) || '').trim();
+  const viaNodeId = req.body && req.body.viaNodeId ? String(req.body.viaNodeId).trim() : null;
+  const excludedSegmentIds = Array.isArray(req.body && req.body.excludedSegmentIds)
+    ? req.body.excludedSegmentIds.map((v) => String(v))
+    : [];
+  const maxPaths = Number(req.body && req.body.maxPaths) || 5;
+
+  if (!originNodeId || !targetNodeId) {
+    res.status(400).json({ error: 'Titik asal dan titik akhir wajib dipilih.' });
+    return;
+  }
+  if (originNodeId === targetNodeId) {
+    res.status(400).json({ error: 'Titik asal dan titik akhir tidak boleh sama.' });
+    return;
+  }
+
+  const { segments } = await loadAllNetworkData();
+  const [spliceRows] = await pool.query(
+    'SELECT node_id AS nodeId, segment_a_id AS segmentAId, segment_b_id AS segmentBId, status FROM core_splices'
+  );
+  const paths = findAutoConnectedPaths({
+    originNodeId,
+    targetNodeId,
+    segments,
+    viaNodeId,
+    excludedSegmentIds,
+    splices: spliceRows,
+    maxPaths,
+  });
+  res.json({ paths });
 }));
 
 // --- MULTI-SEGMENT OTDR TRACE ---

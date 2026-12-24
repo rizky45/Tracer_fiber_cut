@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Crosshair,
   ExternalLink,
@@ -12,22 +12,34 @@ import {
   AlertTriangle,
   ArrowRight,
   ArrowLeft,
+  ArrowUpDown,
+  Route,
+  Ban,
+  RotateCcw,
 } from 'lucide-react';
-import { resolveChainPlanFromOrigin } from '../lib/geo.ts';
+import { findAutoConnectedPaths, resolveChainPlanFromOrigin } from '../lib/geo.ts';
 import type {
   BackboneRoute,
   CableSegment,
+  CoreSplice,
   NetworkNode,
   TraceDirection,
   TraceResult,
 } from '../types.ts';
 
+export type TracerChainMode = 'auto' | 'preset' | 'custom';
+
 interface TracerSidebarProps {
   nodes: NetworkNode[];
   segments: CableSegment[];
   routes: BackboneRoute[];
+  splices?: CoreSplice[];
+  chainMode: TracerChainMode;
+  onChangeChainMode: (mode: TracerChainMode) => void;
   originNodeId: string;
   onChangeOriginNode: (nodeId: string) => void;
+  targetNodeId: string;
+  onChangeTargetNode: (nodeId: string) => void;
   selectedRouteId: string;
   onChangeRouteId: (routeId: string) => void;
   traceDirection: TraceDirection;
@@ -54,8 +66,13 @@ export function TracerSidebar({
   nodes,
   segments,
   routes,
+  splices = [],
+  chainMode,
+  onChangeChainMode,
   originNodeId,
   onChangeOriginNode,
+  targetNodeId,
+  onChangeTargetNode,
   selectedRouteId,
   onChangeRouteId,
   traceDirection,
@@ -72,7 +89,9 @@ export function TracerSidebar({
   telegramConfigured,
   onFocusCoords,
 }: TracerSidebarProps) {
-  const [chainMode, setChainMode] = useState<'preset' | 'custom'>('preset');
+  const [viaNodeId, setViaNodeId] = useState('');
+  const [excludedSegmentIds, setExcludedSegmentIds] = useState<string[]>([]);
+  const [selectedAutoPathId, setSelectedAutoPathId] = useState('');
   const [copied, setCopied] = useState(false);
   const [showTicketForm, setShowTicketForm] = useState(false);
   const [affectedCores, setAffectedCores] = useState('Core 1–2 (Tube 1 Biru)');
@@ -83,6 +102,40 @@ export function TracerSidebar({
 
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const segMap = useMemo(() => new Map(segments.map((s) => [s.id, s])), [segments]);
+
+  // Discover up to 5 loop-free connected paths between Origin (A) and Target (B)
+  const autoCandidates = useMemo(() => {
+    if (chainMode !== 'auto' || !originNodeId || !targetNodeId || originNodeId === targetNodeId) {
+      return [];
+    }
+    return findAutoConnectedPaths({
+      originNodeId,
+      targetNodeId,
+      segments,
+      viaNodeId: viaNodeId || null,
+      excludedSegmentIds,
+      splices,
+      maxPaths: 5,
+    });
+  }, [chainMode, originNodeId, targetNodeId, segments, viaNodeId, excludedSegmentIds, splices]);
+
+  // Keep customSegmentIds in sync with the active auto-discovered route so map highlight & /api/trace-cut use it directly
+  useEffect(() => {
+    if (chainMode !== 'auto') return;
+    if (autoCandidates.length === 0) {
+      if (selectedAutoPathId) setSelectedAutoPathId('');
+      if (customSegmentIds.length > 0) onChangeCustomSegmentIds([]);
+      return;
+    }
+    const chosen = autoCandidates.find((c) => c.id === selectedAutoPathId) ?? autoCandidates[0];
+    if (chosen.id !== selectedAutoPathId) setSelectedAutoPathId(chosen.id);
+    const sameList =
+      chosen.segmentIds.length === customSegmentIds.length &&
+      chosen.segmentIds.every((id, idx) => id === customSegmentIds[idx]);
+    if (!sameList) {
+      onChangeCustomSegmentIds(chosen.segmentIds);
+    }
+  }, [chainMode, autoCandidates, selectedAutoPathId, customSegmentIds, onChangeCustomSegmentIds]);
 
   const rawSegmentIds = useMemo(() => {
     if (chainMode === 'preset') {
@@ -98,10 +151,16 @@ export function TracerSidebar({
         originNodeId,
         segmentIds: rawSegmentIds,
         segments,
-        direction: traceDirection,
+        direction: chainMode === 'auto' ? 'forward' : traceDirection,
       }),
-    [originNodeId, rawSegmentIds, segments, traceDirection]
+    [originNodeId, rawSegmentIds, segments, traceDirection, chainMode]
   );
+
+  const formatNodeTrail = (nodeIds: string[]) => {
+    const codes = nodeIds.map((nid) => nodeMap.get(nid)?.code ?? nid);
+    if (codes.length <= 5) return codes.join(' → ');
+    return `${codes[0]} → ${codes[1]} → … (${codes.length - 3} node) … → ${codes[codes.length - 1]}`;
+  };
 
   // Next reachable segments from the tail of current custom chain (dynamic branching at ODC / JB / OLT)
   const nextAvailableSegments = useMemo(() => {
@@ -164,12 +223,29 @@ export function TracerSidebar({
 
       <div className="p-4 space-y-4 flex-1">
         {/* Mode Switcher */}
-        <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
+        <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-lg">
           <button
             type="button"
-            onClick={() => setChainMode('preset')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-              chainMode === 'preset' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+            onClick={() => {
+              onChangeChainMode('auto');
+              onChangeRouteId('');
+              if (!targetNodeId) {
+                const alt = nodes.find((n) => n.id !== originNodeId && n.type === 'DC')
+                  ?? nodes.find((n) => n.id !== originNodeId);
+                if (alt) onChangeTargetNode(alt.id);
+              }
+            }}
+            className={`px-2 py-1.5 text-[11px] font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+              chainMode === 'auto' ? 'bg-white text-teal-800 shadow-xs font-semibold' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Lacak Otomatis
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeChainMode('preset')}
+            className={`px-2 py-1.5 text-[11px] font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+              chainMode === 'preset' ? 'bg-white text-slate-900 shadow-xs font-semibold' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
             Rute Terdaftar
@@ -177,28 +253,49 @@ export function TracerSidebar({
           <button
             type="button"
             onClick={() => {
-              setChainMode('custom');
+              onChangeChainMode('custom');
               onChangeRouteId('');
             }}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-              chainMode === 'custom' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+            className={`px-2 py-1.5 text-[11px] font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+              chainMode === 'custom' ? 'bg-white text-slate-900 shadow-xs font-semibold' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Rangkai Cabang Manual
+            Manual
           </button>
         </div>
 
         {/* Origin Node Selector */}
         <div>
-          <label className="block text-xs font-medium text-slate-700 mb-1.5">
-            Titik Asal Ukur OTDR (DC / OLT / ODC / JB)
-          </label>
+          <div className="flex items-center justify-between mb-1.5">
+            <label className="block text-xs font-medium text-slate-700">
+              {chainMode === 'auto'
+                ? 'Titik Asal Ukur OTDR (A)'
+                : 'Titik Asal Ukur OTDR (DC / OLT / ODC / JB)'}
+            </label>
+            {chainMode === 'auto' && originNodeId && targetNodeId && (
+              <button
+                type="button"
+                onClick={() => {
+                  const prevOrigin = originNodeId;
+                  onChangeOriginNode(targetNodeId);
+                  onChangeTargetNode(prevOrigin);
+                  setSelectedAutoPathId('');
+                }}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-teal-700 hover:text-teal-900 cursor-pointer"
+                title="Tukar titik asal dan tujuan"
+              >
+                <ArrowUpDown className="w-3 h-3" />
+                <span>Tukar</span>
+              </button>
+            )}
+          </div>
           <select
             value={originNodeId}
             onChange={(e) => {
               const nextOrigin = e.target.value;
               onChangeOriginNode(nextOrigin);
               if (chainMode === 'custom') onChangeCustomSegmentIds([]);
+              if (chainMode === 'auto') setSelectedAutoPathId('');
               const node = nodeMap.get(nextOrigin);
               if (node) onFocusCoords(node.lat, node.lng, 14);
             }}
@@ -212,8 +309,163 @@ export function TracerSidebar({
           </select>
         </div>
 
-        {/* Route Selection or Custom Branch Builder */}
-        {chainMode === 'preset' ? (
+        {/* Auto Route Finder (A -> B), Preset Route Selection, or Custom Branch Builder */}
+        {chainMode === 'auto' ? (
+          <div className="space-y-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                Titik Akhir / Tujuan (B)
+              </label>
+              <select
+                value={targetNodeId}
+                onChange={(e) => {
+                  const nextTarget = e.target.value;
+                  onChangeTargetNode(nextTarget);
+                  setSelectedAutoPathId('');
+                  setExcludedSegmentIds([]);
+                  if (viaNodeId === nextTarget) setViaNodeId('');
+                }}
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-600/20 focus:border-sky-600"
+              >
+                <option value="">-- Pilih node titik akhir --</option>
+                {nodes.map((n) => (
+                  <option key={n.id} value={n.id} disabled={n.id === originNodeId}>
+                    [{n.type}] {n.code} — {n.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-[11px] font-medium text-slate-600">
+                  Lewati Node Transit / Via (Opsional)
+                </label>
+                {viaNodeId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setViaNodeId('');
+                      setSelectedAutoPathId('');
+                    }}
+                    className="text-[11px] text-teal-700 hover:underline cursor-pointer"
+                  >
+                    Hapus filter
+                  </button>
+                )}
+              </div>
+              <select
+                value={viaNodeId}
+                onChange={(e) => {
+                  setViaNodeId(e.target.value);
+                  setSelectedAutoPathId('');
+                }}
+                className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600"
+              >
+                <option value="">Semua jalur terhubung (otomatis)</option>
+                {nodes
+                  .filter((n) => n.id !== originNodeId && n.id !== targetNodeId)
+                  .map((n) => (
+                    <option key={n.id} value={n.id}>
+                      Via [{n.type}] {n.code} — {n.name}
+                    </option>
+                  ))}
+              </select>
+            </div>
+
+            {excludedSegmentIds.length > 0 && (
+              <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
+                <span>
+                  {excludedSegmentIds.length} segmen dihindari (
+                  {excludedSegmentIds
+                    .map((id) => segMap.get(id)?.code ?? id)
+                    .slice(0, 2)
+                    .join(', ')}
+                  {excludedSegmentIds.length > 2 ? ', …' : ''})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExcludedSegmentIds([]);
+                    setSelectedAutoPathId('');
+                  }}
+                  className="inline-flex items-center gap-1 font-semibold text-amber-900 hover:underline cursor-pointer shrink-0 ml-2"
+                >
+                  <RotateCcw className="w-3 h-3" /> Reset
+                </button>
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-slate-700 inline-flex items-center gap-1.5">
+                  <Route className="w-3.5 h-3.5 text-teal-700" />
+                  Jalur Terhubung ({autoCandidates.length})
+                </span>
+                <span className="text-[11px] text-slate-500">Klik peta untuk pilih Asal/Tujuan</span>
+              </div>
+
+              {!originNodeId || !targetNodeId ? (
+                <p className="text-xs text-slate-500 py-2.5 px-3 bg-slate-50 border border-dashed border-slate-300 rounded-lg">
+                  Pilih Node Asal dan Node Tujuan untuk mencari rute kabel terhubung secara otomatis.
+                </p>
+              ) : originNodeId === targetNodeId ? (
+                <p className="text-xs text-amber-800 py-2 px-3 bg-amber-50 border border-amber-200 rounded-lg">
+                  Titik asal dan titik akhir tidak boleh sama.
+                </p>
+              ) : autoCandidates.length === 0 ? (
+                <div className="text-xs text-amber-900 py-2.5 px-3 bg-amber-50 border border-amber-200 rounded-lg leading-relaxed">
+                  Belum ditemukan jalur kabel yang terhubung langsung dari{' '}
+                  <strong>{nodeMap.get(originNodeId)?.code ?? 'A'}</strong> ke{' '}
+                  <strong>{nodeMap.get(targetNodeId)?.code ?? 'B'}</strong>
+                  {viaNodeId ? ` via ${nodeMap.get(viaNodeId)?.code ?? 'node'}` : ''}. Pastikan ujung
+                  kabel sudah ter-snap di titik JB/ODC atau coba hapus filter.
+                </div>
+              ) : (
+                <div className="space-y-1.5 max-h-[210px] overflow-y-auto pr-0.5">
+                  {autoCandidates.map((cand, idx) => {
+                    const active = cand.id === selectedAutoPathId;
+                    return (
+                      <button
+                        key={cand.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedAutoPathId(cand.id);
+                          onChangeCustomSegmentIds(cand.segmentIds);
+                        }}
+                        className={`w-full text-left px-3 py-2 rounded-lg border transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-teal-50/70 border-teal-600 shadow-xs'
+                            : 'bg-white border-slate-200 hover:border-slate-300 hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className={`font-semibold ${active ? 'text-teal-900' : 'text-slate-900'}`}>
+                            Jalur {idx + 1} {idx === 0 ? '· Terpendek' : '· Alternatif'}
+                          </span>
+                          <span className="font-mono font-semibold text-slate-900 tabular-nums shrink-0">
+                            {cand.totalLengthKm.toFixed(2)} KM
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-600 mt-0.5 leading-snug break-words">
+                          {formatNodeTrail(cand.nodeIds)}
+                        </div>
+                        <div className="flex items-center justify-between gap-2 mt-1 text-[10px] text-slate-500">
+                          <span>{cand.segmentCount} segmen terhubung</span>
+                          {cand.splicedTransitions > 0 && (
+                            <span className="font-medium text-emerald-700">
+                              Sambungan core: {cand.splicedTransitions}/{cand.totalTransitions}
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : chainMode === 'preset' ? (
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1.5">
               Jalur Backbone Aktif
@@ -374,17 +626,34 @@ export function TracerSidebar({
                 return (
                   <div
                     key={seg.id}
-                    className={`flex items-center justify-between px-2 py-1 rounded ${
+                    className={`flex items-center justify-between gap-2 px-2 py-1 rounded ${
                       isCutHere ? 'bg-red-50 text-red-700 font-semibold' : 'bg-slate-50'
                     }`}
                   >
-                    <span className="truncate pr-2">
+                    <span className="truncate pr-1">
                       {seg.code}
                       {reversed ? ' (balik)' : ''}
                     </span>
-                    <span className="shrink-0">
-                      {startKm.toFixed(2)}–{endKm.toFixed(2)} KM
-                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span>
+                        {startKm.toFixed(2)}–{endKm.toFixed(2)} KM
+                      </span>
+                      {chainMode === 'auto' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setExcludedSegmentIds((prev) =>
+                              prev.includes(seg.id) ? prev : [...prev, seg.id]
+                            );
+                            setSelectedAutoPathId('');
+                          }}
+                          className="p-0.5 text-slate-400 hover:text-amber-700 cursor-pointer"
+                          title={`Hindari segmen ${seg.code} untuk mencari jalur alternatif`}
+                        >
+                          <Ban className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 );
               })}

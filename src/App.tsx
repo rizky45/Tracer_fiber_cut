@@ -16,7 +16,7 @@ import { FiberMap, type MapMode, type TileLayerStyle } from './components/FiberM
 import { NetworkManagerPanel } from './components/NetworkManagerPanel.tsx';
 import { NodeDetailModal } from './components/NodeDetailModal.tsx';
 import { ReportsTelegramPanel } from './components/ReportsTelegramPanel.tsx';
-import { TracerSidebar } from './components/TracerSidebar.tsx';
+import { TracerSidebar, type TracerChainMode } from './components/TracerSidebar.tsx';
 import { UsersPanel } from './components/UsersPanel.tsx';
 import { apiRequest, setAuthToken } from './lib/api.ts';
 import { calculatePolylineLengthKm, resolveChainPlanFromOrigin } from './lib/geo.ts';
@@ -70,7 +70,9 @@ export default function App() {
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // Map & OTDR Tracer state
+  const [traceChainMode, setTraceChainMode] = useState<TracerChainMode>('preset');
   const [originNodeId, setOriginNodeId] = useState('');
+  const [targetNodeId, setTargetNodeId] = useState('');
   const [selectedRouteId, setSelectedRouteId] = useState('');
   const [traceDirection, setTraceDirection] = useState<TraceDirection>('forward');
   const [customSegmentIds, setCustomSegmentIds] = useState<string[]>([]);
@@ -202,7 +204,7 @@ export default function App() {
           originNodeId,
           routeId: selectedRouteId || null,
           segmentIds: selectedRouteId ? undefined : customSegmentIds,
-          direction: traceDirection,
+          direction: traceChainMode === 'auto' ? 'forward' : traceDirection,
           otdrDistanceKm: Number(otdrDistanceKm),
         }),
       });
@@ -654,8 +656,13 @@ export default function App() {
                 nodes={nodes}
                 segments={segments}
                 routes={routes}
+                splices={splices}
+                chainMode={traceChainMode}
+                onChangeChainMode={setTraceChainMode}
                 originNodeId={originNodeId}
                 onChangeOriginNode={setOriginNodeId}
+                targetNodeId={targetNodeId}
+                onChangeTargetNode={setTargetNodeId}
                 selectedRouteId={selectedRouteId}
                 onChangeRouteId={setSelectedRouteId}
                 traceDirection={traceDirection}
@@ -1110,6 +1117,7 @@ export default function App() {
                 otbs={otbs}
                 activeChainSegmentIds={view === 'trace' ? activeChainSegmentIds : []}
                 originNodeId={view === 'trace' ? originNodeId : null}
+                targetNodeId={view === 'trace' && traceChainMode === 'auto' ? targetNodeId : null}
                 traceResult={view === 'trace' ? traceResult : null}
                 mapMode={mapMode}
                 draftPoints={draftPoints}
@@ -1119,20 +1127,33 @@ export default function App() {
                 onMapClick={handleMapClick}
                 onSelectOriginNode={(nid) => {
                   setOriginNodeId(nid);
+                  setTraceResult(null);
+                  setTraceError(null);
                   if (view === 'map') setView('trace');
-                  showToast('ok', `Titik asal ukur OTDR dipilih.`);
+                  showToast('ok', 'Titik asal ukur OTDR (A) dipilih.');
+                }}
+                onSelectTargetNode={(nid) => {
+                  setTargetNodeId(nid);
+                  setSelectedRouteId('');
+                  setTraceChainMode('auto');
+                  setTraceResult(null);
+                  setTraceError(null);
+                  if (view === 'map') setView('trace');
+                  showToast('ok', 'Titik tujuan (B) dipilih — jalur terhubung dicari otomatis.');
                 }}
                 onSelectSegment={(seg) => {
-                  if (view === 'trace' && !selectedRouteId && !customSegmentIds.includes(seg.id)) {
+                  if (view === 'trace' && !selectedRouteId && traceChainMode === 'custom' && !customSegmentIds.includes(seg.id)) {
                     setCustomSegmentIds((prev) => [...prev, seg.id]);
                   }
                 }}
                 onTraceFromSegment={(seg) => {
                   const matchedRoute = routes.find((r) => r.segmentIds.includes(seg.id));
                   if (matchedRoute) {
+                    setTraceChainMode('preset');
                     setSelectedRouteId(matchedRoute.id);
                     setOriginNodeId(matchedRoute.originNodeId);
                   } else {
+                    setTraceChainMode('custom');
                     setSelectedRouteId('');
                     setCustomSegmentIds([seg.id]);
                     setOriginNodeId(seg.fromNodeId);
