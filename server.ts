@@ -1614,8 +1614,6 @@ app.post('/api/segments/:id/split', requireAuth, (req, res) => {
   }
 
   const split = splitPolylineAtNode(seg.points, { lat: splitNode.lat, lng: splitNode.lng });
-  split.firstPoints[0] = { lat: fromNode.lat, lng: fromNode.lng };
-  split.secondPoints[split.secondPoints.length - 1] = { lat: toNode.lat, lng: toNode.lng };
 
   const halfSlack = Number((seg.slackKm / 2).toFixed(4));
   const rawSecondCode = `${seg.code}-B`;

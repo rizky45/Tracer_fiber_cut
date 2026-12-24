@@ -162,7 +162,10 @@ export function findClosestPointOnPolyline(
 }
 
 /**
- * Splits a polyline into two connected polylines meeting exactly at `nodePoint`.
+ * Splits a polyline into two connected polylines directly along the existing cable geometry
+ * (at the nearest projected point on the line) WITHOUT bending or inventing a diagonal detour
+ * toward `nodePoint`. The two resulting segments remain connected to the target node logically
+ * for splicing inside Data Sambungan Core.
  */
 export function splitPolylineAtNode(
   points: LatLngPoint[],
@@ -173,22 +176,26 @@ export function splitPolylineAtNode(
     lng: Number(nodePoint.lng.toFixed(6)),
   };
   const proj = findClosestPointOnPolyline(points, cleanNode);
+  const splitPoint: LatLngPoint = {
+    lat: Number(proj.projected.lat.toFixed(6)),
+    lng: Number(proj.projected.lng.toFixed(6)),
+  };
   const firstRaw = points.slice(0, proj.legIndex + 1).map((p) => ({ lat: p.lat, lng: p.lng }));
   const secondRaw = points.slice(proj.legIndex + 1).map((p) => ({ lat: p.lat, lng: p.lng }));
 
-  if (firstRaw.length === 0) firstRaw.push(points[0]);
-  if (secondRaw.length === 0) secondRaw.push(points[points.length - 1]);
+  if (firstRaw.length === 0) firstRaw.push({ lat: points[0].lat, lng: points[0].lng });
+  if (secondRaw.length === 0) secondRaw.push({ lat: points[points.length - 1].lat, lng: points[points.length - 1].lng });
 
-  firstRaw.push(cleanNode);
-  const secondPoints = [cleanNode, ...secondRaw];
+  firstRaw.push(splitPoint);
+  const secondPoints = [splitPoint, ...secondRaw];
 
   const dedupe = (arr: LatLngPoint[]) =>
     arr.filter((p, idx) => idx === 0 || Math.abs(p.lat - arr[idx - 1].lat) > 1e-7 || Math.abs(p.lng - arr[idx - 1].lng) > 1e-7);
 
   let firstPoints = dedupe(firstRaw);
   let secondClean = dedupe(secondPoints);
-  if (firstPoints.length < 2) firstPoints = [points[0], cleanNode];
-  if (secondClean.length < 2) secondClean = [cleanNode, points[points.length - 1]];
+  if (firstPoints.length < 2) firstPoints = [points[0], splitPoint];
+  if (secondClean.length < 2) secondClean = [splitPoint, points[points.length - 1]];
 
   return {
     firstPoints,

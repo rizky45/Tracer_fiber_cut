@@ -411,7 +411,8 @@ export function NodeDetailModal({
               <strong>Jalur kabel melewati dekat node ini:</strong>{' '}
               {nearbyPassingSegments[0].seg.code} ({nearbyPassingSegments[0].seg.name}) berjarak{' '}
               {Math.round(nearbyPassingSegments[0].distKm * 1000)} meter dari titik {node.code}.
-              Pecah jalur agar ujung kabel masuk otomatis ke dalam node ini.
+              Masukkan segmen ke node ini tanpa mengubah garis kabel asli, lalu hubungkan di{' '}
+              <strong>Data Sambungan Core</strong>.
             </div>
             <button
               type="button"

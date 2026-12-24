@@ -404,7 +404,7 @@ export default function App() {
         await loadBootstrap();
         showToast(
           'ok',
-          `Segmen ${seg.code} dipecah di ${node.code} menjadi ${res.firstSegment.code} & ${res.secondSegment.code}.`
+          `Segmen ${seg.code} dipecah mengikuti garis asli & dimasukkan ke ${node.code} (${res.firstSegment.code} & ${res.secondSegment.code}). Luruskan koneksinya di Data Sambungan Core.`
         );
       } catch (err) {
         showToast('err', err instanceof Error ? err.message : 'Gagal memecah segmen kabel.');

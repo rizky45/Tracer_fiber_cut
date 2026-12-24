@@ -356,18 +356,22 @@ function splitPolylineAtNode(points, nodePoint) {
     lng: Number(Number(nodePoint.lng).toFixed(6)),
   };
   const proj = findClosestPointOnPolyline(points, cleanNode);
+  const splitPoint = {
+    lat: Number(Number(proj.projected.lat).toFixed(6)),
+    lng: Number(Number(proj.projected.lng).toFixed(6)),
+  };
   const firstRaw = points.slice(0, proj.legIndex + 1).map((p) => ({ lat: p.lat, lng: p.lng }));
   const secondRaw = points.slice(proj.legIndex + 1).map((p) => ({ lat: p.lat, lng: p.lng }));
-  if (firstRaw.length === 0) firstRaw.push(points[0]);
-  if (secondRaw.length === 0) secondRaw.push(points[points.length - 1]);
-  firstRaw.push(cleanNode);
-  const secondRawFull = [cleanNode, ...secondRaw];
+  if (firstRaw.length === 0) firstRaw.push({ lat: points[0].lat, lng: points[0].lng });
+  if (secondRaw.length === 0) secondRaw.push({ lat: points[points.length - 1].lat, lng: points[points.length - 1].lng });
+  firstRaw.push(splitPoint);
+  const secondRawFull = [splitPoint, ...secondRaw];
   const dedupe = (arr) =>
     arr.filter((p, idx) => idx === 0 || Math.abs(p.lat - arr[idx - 1].lat) > 1e-7 || Math.abs(p.lng - arr[idx - 1].lng) > 1e-7);
   let firstPoints = dedupe(firstRaw);
   let secondPoints = dedupe(secondRawFull);
-  if (firstPoints.length < 2) firstPoints = [points[0], cleanNode];
-  if (secondPoints.length < 2) secondPoints = [cleanNode, points[points.length - 1]];
+  if (firstPoints.length < 2) firstPoints = [points[0], splitPoint];
+  if (secondPoints.length < 2) secondPoints = [splitPoint, points[points.length - 1]];
   return { firstPoints, secondPoints, distanceToLineKm: proj.distanceKm };
 }
 

@@ -1036,9 +1036,6 @@ app.post('/api/segments/:id/split', requireAuth, wrap(async (req, res) => {
     }
 
     const split = splitPolylineAtNode(points, { lat: Number(splitNode.latitude), lng: Number(splitNode.longitude) });
-    // Snap outer endpoints to exact node centers too
-    split.firstPoints[0] = { lat: Number(fromNode.latitude), lng: Number(fromNode.longitude) };
-    split.secondPoints[split.secondPoints.length - 1] = { lat: Number(toNode.latitude), lng: Number(toNode.longitude) };
 
     const len1 = calculatePolylineLengthKm(split.firstPoints);
     const len2 = calculatePolylineLengthKm(split.secondPoints);
